@@ -96,5 +96,68 @@ class StreamTests(unittest.TestCase):
         mock_get.assert_called_once_with("https://signed.example/final.json")
 
 
+EVENTS = [
+    {"runId": "r", "seq": 1, "type": "delta", "data": [["i", 0, "metadata: x"]]},
+    {"runId": "r", "seq": 2, "type": "result", "data": "data:image/png;base64,AAAA"},
+    {"runId": "r", "seq": 3, "type": "progress",
+     "data": {"a": {}, "b": [1], "c": 'a } "b"\ndata: ] \u00e9 \u20ac \U0001f600'}},
+    {"runId": "r", "seq": 4, "type": "end", "data": {"result": "metadata: done"}},
+]
+
+
+def stream_shapes():
+    encoded = [json.dumps(event, ensure_ascii=False) for event in EVENTS]
+    return {
+        "sse frames": "".join(f"data: {j}\n\n" for j in encoded),
+        "crlf, no space": "".join(f"data:{j}\r\n\r\n" for j in encoded),
+        "one newline": "".join(f"data: {j}\n" for j in encoded),
+        "no newline": "".join(f"data: {j}" for j in encoded),
+        "no trailing blank line": "\n\n".join(f"data: {j}" for j in encoded),
+        "raw concatenated json": "".join(encoded),
+        "double-encoded strings": "".join(f"data: {json.dumps(j)}\n\n" for j in encoded),
+        "comments and other fields": "".join(
+            f': ping {{"type":"no"}}\nevent: message\nid: 1\nretry: 5\ndata: {j}\n\n'
+            for j in encoded
+        ),
+        "after a broken frame": 'data: {"type":"cut\n\ndata: {"type":"cut",\n\ndata: [DONE]\n\n'
+        + "".join(f"data: {j}\n\n" for j in encoded),
+    }
+
+
+class StreamParsingTests(unittest.TestCase):
+    def collect(self, chunks):
+        client = KitchenClient(EntryCodeAuthorization("test-auth-code"))
+        with patch("entry_on_kitchen.Kitchen.requests.post") as mock_post:
+            mock_post.return_value = FakeResponse(chunks=chunks)
+            return list(client.stream("recipe", "entry", {}))
+
+    def test_every_shape_at_every_split_point(self):
+        for name, payload in stream_shapes().items():
+            data = payload.encode("utf-8")
+            with self.subTest(name):
+                self.assertEqual(self.collect([data]), EVENTS)
+                self.assertEqual(self.collect([data[i:i + 1] for i in range(len(data))]), EVENTS)
+                for split in range(1, len(data)):
+                    self.assertEqual(self.collect([data[:split], data[split:]]), EVENTS, split)
+
+    def test_each_event_is_delivered_before_the_stream_ends(self):
+        client = KitchenClient(EntryCodeAuthorization("test-auth-code"))
+        consumed = []
+
+        def chunks():
+            consumed.append(1)
+            yield f"data: {json.dumps(EVENTS[0])}".encode("utf-8")
+            consumed.append(2)
+            yield b"\n\n"
+
+        response = FakeResponse()
+        response.iter_content = chunks
+        with patch("entry_on_kitchen.Kitchen.requests.post", return_value=response):
+            events = client.stream("recipe", "entry", {})
+            self.assertEqual(next(events), EVENTS[0])
+            self.assertEqual(consumed, [1])
+            events.close()
+
+
 if __name__ == "__main__":
     unittest.main()

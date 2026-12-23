@@ -5,8 +5,10 @@ Provides a simple interface for executing recipes synchronously and
 receiving real-time streaming updates.
 """
 
+import codecs
 import json
-from typing import Any, Callable, Dict, Iterator, List, Literal, Optional
+import re
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional
 
 import requests
 
@@ -24,6 +26,7 @@ ThinkingLevel = Literal["off", "low", "medium", "high", "xhigh", "max"]
 _THINKING_LEVELS = frozenset(("off", "low", "medium", "high", "xhigh", "max"))
 _AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid"
 _AUTHORIZATION_HEADER_NAMES = frozenset(("authorization", "x-entry-auth-code"))
+_SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
 
 
 class KitchenClient:
@@ -435,95 +438,87 @@ class KitchenClient:
         return result
 
     @staticmethod
-    def _extract_complete_json_objects(input_str: str) -> List[str]:
-        """Extract complete JSON objects from concatenated stream text."""
-        objects = []
+    def _split_stream_values(texts: Iterable[str]) -> Iterator[str]:
+        """Split streamed text into complete JSON objects and JSON strings.
+
+        Handles SSE "data:" lines and raw concatenated JSON. "data:" is a field
+        name only between events; inside a JSON value it is ordinary content.
+        Comments and other SSE fields are skipped. State is kept across texts,
+        so the result does not depend on where chunks are split.
+        """
+        value = ""  # the JSON value being read
         depth = 0
         in_string = False
-        escape_next = False
-        start_idx = -1
+        escaped = False
+        line_start = None  # start of the current line inside a value
+        pending = ""  # text seen between values
+        skip_line = False
 
-        for i, char in enumerate(input_str):
-            if escape_next:
-                escape_next = False
-                continue
-            if char == "\\":
-                escape_next = True
-                continue
-            if char == '"':
-                in_string = not in_string
-                continue
-            if not in_string:
-                if char == "{":
-                    if depth == 0:
-                        start_idx = i
-                    depth += 1
-                elif char == "}":
-                    depth -= 1
-                    if depth == 0 and start_idx != -1:
-                        objects.append(input_str[start_idx : i + 1])
-                        start_idx = -1
-        return objects
+        for text in texts:
+            for char in text:
+                newline = char in "\r\n"
+                if value:
+                    value += char
+                    if in_string:
+                        # A JSON string cannot hold a raw newline: the value is broken.
+                        if newline:
+                            value = ""
+                        elif escaped:
+                            escaped = False
+                        elif char == "\\":
+                            escaped = True
+                        elif char == '"':
+                            in_string = False
+                    elif newline:
+                        line_start = ""
+                        continue
+                    else:
+                        if char == '"':
+                            in_string = True
+                        elif char == "{":
+                            depth += 1
+                        elif char == "}":
+                            depth -= 1
+                        if line_start is not None:
+                            line_start += char
+                            # A new "data:" line means the unfinished value will never close.
+                            if line_start == "data:":
+                                value = ""
+                            elif not "data:".startswith(line_start):
+                                line_start = None
+                    if value and not in_string and depth == 0:
+                        yield value
+                        value = ""
+                elif skip_line:
+                    skip_line = not newline
+                elif newline:
+                    pending = ""
+                elif char == "{" or (char == '"' and not pending):
+                    value = char
+                    depth = 1 if char == "{" else 0
+                    in_string = char == '"'
+                    escaped = False
+                    line_start = None
+                    pending = ""
+                elif pending or not char.isspace():
+                    pending += char
+                    if char == ":" and _SSE_FIELD.fullmatch(pending):
+                        skip_line = pending != "data:"
+                        pending = ""
 
     def _iter_response_events(self, response: Any) -> Iterator[Dict[str, Any]]:
         """Parse SSE and concatenated JSON response chunks into events."""
-        buffer = ""
-
-        for chunk in response.iter_content():
-            if not chunk:
-                continue
-            buffer += chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
-
-            if "data:" in buffer:
-                lines = buffer.split("data:")
-                last_line = lines[-1].strip()
-                all_but_last_complete = not last_line or last_line.endswith("}") or last_line.endswith("]")
-                lines_to_process = len(lines) if all_but_last_complete else len(lines) - 1
-                processed_chars = 0
-
-                for i in range(lines_to_process):
-                    line = lines[i].strip()
-                    if line:
-                        obj = self._parse_stream_event(line)
-                        if obj:
-                            yield obj
-                        else:
-                            for obj_str in self._extract_complete_json_objects(line):
-                                obj = self._parse_stream_event(obj_str)
-                                if obj:
-                                    yield obj
-                        processed_chars += len(line) + 5
-                    else:
-                        processed_chars += 5
-
-                if processed_chars > 0 and processed_chars < len(buffer):
-                    buffer = buffer[processed_chars:]
-                elif lines_to_process == len(lines):
-                    buffer = ""
-            else:
-                objects = self._extract_complete_json_objects(buffer)
-                last_end_idx = 0
-                for obj_str in objects:
-                    obj = self._parse_stream_event(obj_str)
-                    if obj:
-                        yield obj
-                        last_end_idx += len(obj_str)
-                buffer = buffer[last_end_idx:]
-
-        if buffer.strip():
-            lines = buffer.split("data:")
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
-                obj = self._parse_stream_event(line)
-                if obj:
-                    yield obj
-                else:
-                    for obj_str in self._extract_complete_json_objects(line):
-                        obj = self._parse_stream_event(obj_str)
-                        if obj:
-                            yield obj
+        # Incremental decoding: a multi-byte character may span chunks.
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        texts = (
+            decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
+            for chunk in response.iter_content()
+            if chunk
+        )
+        for value in self._split_stream_values(texts):
+            event = self._parse_stream_event(value)
+            if event:
+                yield event
 
     def stream(
         self,
