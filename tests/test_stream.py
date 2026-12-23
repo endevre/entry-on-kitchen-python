@@ -104,6 +104,8 @@ EVENTS = [
     {"runId": "r", "seq": 4, "type": "end", "data": {"result": "metadata: done"}},
 ]
 
+CUTS = ['{"type":"cut",', '{"type":"cut","seq":1', '{"type":"cut","data":', '{"type":"cut","data":{"a":[']
+
 
 def stream_shapes():
     encoded = [json.dumps(event, ensure_ascii=False) for event in EVENTS]
@@ -121,6 +123,12 @@ def stream_shapes():
         ),
         "after a broken frame": 'data: {"type":"cut\n\ndata: {"type":"cut",\n\ndata: [DONE]\n\n'
         + "".join(f"data: {j}\n\n" for j in encoded),
+        "after events cut off outside a string": "".join(
+            f"data: {cut}data: {j}\n\n" for cut, j in zip(CUTS, encoded)
+        ),
+        "after events cut off outside a string, no newlines": "".join(
+            f"data: {cut}data: {j}" for cut, j in zip(CUTS, encoded)
+        ),
     }
 
 
@@ -136,6 +144,14 @@ class StreamParsingTests(unittest.TestCase):
             data = payload.encode("utf-8")
             with self.subTest(name):
                 self.assertEqual(self.collect([data]), EVENTS)
+                self.assertEqual(self.collect([data[i:i + 1] for i in range(len(data))]), EVENTS)
+                for split in range(1, len(data)):
+                    self.assertEqual(self.collect([data[:split], data[split:]]), EVENTS, split)
+
+    def test_leading_byte_order_mark_is_skipped(self):
+        for name, payload in stream_shapes().items():
+            data = payload.encode("utf-8-sig")
+            with self.subTest(name):
                 self.assertEqual(self.collect([data[i:i + 1] for i in range(len(data))]), EVENTS)
                 for split in range(1, len(data)):
                     self.assertEqual(self.collect([data[:split], data[split:]]), EVENTS, split)

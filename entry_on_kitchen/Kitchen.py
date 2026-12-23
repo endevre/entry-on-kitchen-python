@@ -441,16 +441,16 @@ class KitchenClient:
     def _split_stream_values(texts: Iterable[str]) -> Iterator[str]:
         """Split streamed text into complete JSON objects and JSON strings.
 
-        Handles SSE "data:" lines and raw concatenated JSON. "data:" is a field
-        name only between events; inside a JSON value it is ordinary content.
-        Comments and other SSE fields are skipped. State is kept across texts,
-        so the result does not depend on where chunks are split.
+        Handles SSE "data:" lines and raw concatenated JSON. Inside a JSON
+        string, "data:" is ordinary content. Comments and other SSE fields are
+        skipped. State is kept across texts, so the result does not depend on
+        where chunks are split.
         """
         value = ""  # the JSON value being read
         depth = 0
         in_string = False
         escaped = False
-        line_start = None  # start of the current line inside a value
+        matched = 0  # characters of "data:" seen outside a string
         pending = ""  # text seen between values
         skip_line = False
 
@@ -469,9 +469,6 @@ class KitchenClient:
                             escaped = True
                         elif char == '"':
                             in_string = False
-                    elif newline:
-                        line_start = ""
-                        continue
                     else:
                         if char == '"':
                             in_string = True
@@ -479,13 +476,11 @@ class KitchenClient:
                             depth += 1
                         elif char == "}":
                             depth -= 1
-                        if line_start is not None:
-                            line_start += char
-                            # A new "data:" line means the unfinished value will never close.
-                            if line_start == "data:":
-                                value = ""
-                            elif not "data:".startswith(line_start):
-                                line_start = None
+                        # Valid JSON has no bare "data:", so this is the next field
+                        # and the unfinished value will never close.
+                        matched = matched + 1 if char == "data:"[matched] else int(char == "d")
+                        if matched == 5:
+                            value = ""
                     if value and not in_string and depth == 0:
                         yield value
                         value = ""
@@ -498,7 +493,7 @@ class KitchenClient:
                     depth = 1 if char == "{" else 0
                     in_string = char == '"'
                     escaped = False
-                    line_start = None
+                    matched = 0
                     pending = ""
                 elif pending or not char.isspace():
                     pending += char
@@ -508,8 +503,9 @@ class KitchenClient:
 
     def _iter_response_events(self, response: Any) -> Iterator[Dict[str, Any]]:
         """Parse SSE and concatenated JSON response chunks into events."""
-        # Incremental decoding: a multi-byte character may span chunks.
-        decoder = codecs.getincrementaldecoder("utf-8")()
+        # Incremental decoding: a multi-byte character may span chunks. Like
+        # TextDecoder, "utf-8-sig" drops a leading byte order mark.
+        decoder = codecs.getincrementaldecoder("utf-8-sig")()
         texts = (
             decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
             for chunk in response.iter_content()
