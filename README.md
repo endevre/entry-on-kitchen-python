@@ -159,6 +159,14 @@ Dictionary objects representing stream events with keys:
 - `"info"`: Informational messages
 - `"end"`: Final result (marks completion)
 
+The `data` of a `"delta"` event is a list of operations, not text. Pass it to
+`apply_delta` to rebuild the output of that socket. See
+[Streaming LLM Responses](#streaming-llm-responses).
+
+By default, outputs arrive as `"delta"` events. `"progress"` and `"result"`
+events are only sent when the request asks for them, which this SDK does not do
+by default.
+
 **Example:**
 ```python
 for event in client.stream(
@@ -169,10 +177,12 @@ for event in client.stream(
     event_type = event["type"]
 
     if event_type == "progress":
+        # Only sent when the request asks for progress events
         data = event["data"]
         print(f"Progress: {data['blockPosition']}/{data['blocksToExitBlock']}")
 
     elif event_type == "result":
+        # Only sent when the request asks for result events
         socket = event["socket"]
         data = event["data"]
         print(f"Result from {socket}: {data}")
@@ -202,6 +212,25 @@ for raw_json in client.stream_raw(
     print(raw_json)
 ```
 
+#### `apply_delta(original, delta)`
+
+Apply the operations of one `"delta"` event to the text rebuilt so far, and
+return the new text. The text is JSON: a string keeps its quotes and escapes.
+Start from `""`, keep one text per socket, and call `json.loads` on the finished
+text.
+
+```python
+import json
+
+from entry_on_kitchen import KitchenClient
+
+text = KitchenClient.apply_delta("", [["i", 0, '"He"']])
+text = KitchenClient.apply_delta(text, [["i", 3, "llo"]])
+
+print(text)              # "Hello"  (with the quotes)
+print(json.loads(text))  # Hello
+```
+
 ## Complete Examples
 
 ### Synchronous Execution
@@ -227,12 +256,20 @@ print(f"Result: {result.get('result')}")
 
 ### Streaming with Progress Tracking
 
+By default, outputs arrive as `"delta"` events, which this example rebuilds into
+one value for each socket. `"progress"` and `"result"` events are only sent when
+the request asks for them, which this SDK does not do by default. The example
+works with and without them.
+
 ```python
+import json
+
 from entry_on_kitchen import EntryCodeAuthorization, KitchenClient
 
 client = KitchenClient(authorization=EntryCodeAuthorization("your-auth-code"))
 
-result_buffer = {}
+texts = {}  # JSON text rebuilt so far, by socket
+result_buffer = {}  # finished values, by socket
 
 for event in client.stream(
     recipe_id="my-recipe",
@@ -245,6 +282,10 @@ for event in client.stream(
         total = event["data"]["blocksToExitBlock"]
         print(f"\rProgress: {block}/{total} blocks", end="", flush=True)
 
+    elif event["type"] == "delta":
+        socket = event["socket"]
+        texts[socket] = client.apply_delta(texts.get(socket, ""), event["data"])
+
     elif event["type"] == "result":
         # Store results
         socket = event["socket"]
@@ -252,6 +293,9 @@ for event in client.stream(
         print(f"\nReceived result from {socket}")
 
     elif event["type"] == "end":
+        for socket, text in texts.items():
+            if text:
+                result_buffer[socket] = json.loads(text)
         print("\nExecution complete!")
         print(f"Final result: {event['data']}")
 
@@ -261,11 +305,16 @@ print("\nAll results:", result_buffer)
 ### Streaming LLM Responses
 
 ```python
+import json
+
 from entry_on_kitchen import EntryCodeAuthorization, KitchenClient
 
 client = KitchenClient(authorization=EntryCodeAuthorization("your-auth-code"))
 
-full_response = ""
+texts = {}  # JSON text rebuilt so far, by socket
+printed = {}  # text already printed, by socket
+responses = {}  # finished values, by socket
+current = None  # socket printed last
 
 for event in client.stream(
     recipe_id="llm-recipe",
@@ -273,14 +322,30 @@ for event in client.stream(
     body={"prompt": "Tell me a story"}
 ):
     if event["type"] == "delta":
-        # Delta updates contain incremental text
-        for op in event["data"]:
-            if op[0] == "i":  # Insert operation
-                position, length, text = op[1], op[2], op[3]
-                full_response += text
-                print(text, end="", flush=True)
+        socket = event["socket"]
+        texts[socket] = client.apply_delta(texts.get(socket, ""), event["data"])
+
+        # Print text as it arrives. Skip while the JSON is not complete.
+        try:
+            value = json.loads(texts[socket])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, str) and value != printed.get(socket, ""):
+            shown = printed.get(socket, "")
+            rewritten = not value.startswith(shown)
+            if rewritten:  # Earlier text changed: print it again from the start
+                shown = ""
+            # Name the socket when the output moves to another one
+            if current not in (None, socket) or (rewritten and len(printed) > 1):
+                print(f"\n[{socket}]")
+            elif rewritten:
+                print()
+            print(value[len(shown):], end="", flush=True)
+            printed[socket] = value
+            current = socket
 
     elif event["type"] == "end":
+        responses = {socket: json.loads(text) for socket, text in texts.items() if text}
         print("\n\nComplete!")
 ```
 
