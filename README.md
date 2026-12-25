@@ -69,6 +69,10 @@ the client's single bounded recovery attempt. The callback's return value is
 used as the raw `Authorization` header value; include `Bearer ` yourself when
 your API expects that scheme.
 
+Spaces, tabs and line breaks around an entry code or token are trimmed. A value
+that still holds a character a header cannot carry raises `AuthorizationError`
+before the request is sent.
+
 ```python
 from entry_on_kitchen import BearerAuthorization, KitchenClient
 

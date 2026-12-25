@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optio
 
 import requests
 
-from .auth import Authorization
+from .auth import Authorization, AuthorizationError
 from .tools import (
     create_tool_error,
     create_tool_result,
@@ -27,6 +27,30 @@ _THINKING_LEVELS = frozenset(("off", "low", "medium", "high", "xhigh", "max"))
 _AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid"
 _AUTHORIZATION_HEADER_NAMES = frozenset(("authorization", "x-entry-auth-code"))
 _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
+# A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
+_UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
+
+
+def _authorization_header_value(name: str, value: Any) -> Any:
+    """Trim a credential, or refuse one that cannot be sent without quoting it.
+
+    The HTTP library's own errors quote the whole value, so check it first.
+    """
+    if value is None:  # requests leaves such a header out
+        return None
+    if isinstance(value, (str, bytes)):
+        value = value.strip(" \t\r\n" if isinstance(value, str) else b" \t\r\n")
+        text = value if isinstance(value, str) else value.decode("latin-1")
+        # requests also refuses a str that starts with U+0085 or U+00A0.
+        refused_start = isinstance(value, str) and value[:1].isspace()
+        if not refused_start and not _UNSENDABLE_HEADER_CHARACTER.search(text):
+            return value
+
+    label = "entry code" if name.lower() == "x-entry-auth-code" else "authorization token"
+    raise AuthorizationError(
+        f"Malformed {label}: it contains a line break or another character "
+        "that a header cannot carry"
+    )
 
 
 class KitchenClient:
@@ -88,7 +112,9 @@ class KitchenClient:
         for key in list(request_headers):
             if str(key).lower() in _AUTHORIZATION_HEADER_NAMES:
                 del request_headers[key]
-        request_headers.update(self.authorization.get_headers(force_refresh=force_refresh))
+        auth_headers = self.authorization.get_headers(force_refresh=force_refresh)
+        for name, value in auth_headers.items():
+            request_headers[name] = _authorization_header_value(name, value)
         return request_headers
 
     def _get_base_url(self) -> str:
