@@ -115,9 +115,9 @@ class ApplyDeltaTests(unittest.TestCase):
 
 
 class ReadmeStreamingTests(unittest.TestCase):
-    def run_example(self, events):
-        """Run the README's LLM streaming example against a local server."""
-        section = README.read_text(encoding="utf-8").split("### Streaming LLM Responses\n")[1]
+    def run_example(self, events, heading="Streaming LLM Responses"):
+        """Run a README streaming example against a local server."""
+        section = README.read_text(encoding="utf-8").split(f"### {heading}\n")[1]
         code = re.search(r"```python\n(.*?)```", section, re.DOTALL).group(1)
         body = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode("utf-8")
 
@@ -147,7 +147,7 @@ class ReadmeStreamingTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
-        return output.getvalue(), namespace["responses"]
+        return output.getvalue(), namespace
 
     def events(self, states):
         previous = ""
@@ -160,19 +160,70 @@ class ReadmeStreamingTests(unittest.TestCase):
     def test_prints_text_as_it_arrives(self):
         answer = 'Hi "you"\n\U0001f600'
         states = [json.dumps(value) for value in ("Hi", 'Hi "you"', answer)]
-        output, responses = self.run_example(self.events(states))
+        output, namespace = self.run_example(self.events(states))
         self.assertEqual(output, answer + "\n\nComplete!\n")
-        self.assertEqual(responses, {"out": answer})
+        self.assertEqual(namespace["responses"], {"out": answer})
 
     def test_incomplete_json_part_way(self):
-        output, responses = self.run_example(self.events(['"Hel', '"Hello\\', '"Hello\\n"']))
+        output, namespace = self.run_example(self.events(['"Hel', '"Hello\\', '"Hello\\n"']))
         self.assertEqual(output, "Hello\n\n\nComplete!\n")
-        self.assertEqual(responses, {"out": "Hello\n"})
+        self.assertEqual(namespace["responses"], {"out": "Hello\n"})
 
     def test_rewritten_text_is_printed_again(self):
-        output, responses = self.run_example(self.events(['"cat"', '"dog"']))
+        output, namespace = self.run_example(self.events(['"cat"', '"dog"']))
         self.assertEqual(output, "cat\ndog\n\nComplete!\n")
-        self.assertEqual(responses, {"out": "dog"})
+        self.assertEqual(namespace["responses"], {"out": "dog"})
+
+    def socket_events(self, updates):
+        states = {}
+        events = []
+        for socket, value in updates:
+            state = json.dumps(value)
+            delta = make_delta(states.get(socket, ""), state)
+            events.append({"type": "delta", "socket": socket, "data": delta})
+            states[socket] = state
+        return events + [{"type": "end", "data": {}}]
+
+    def test_alternating_sockets_are_named(self):
+        updates = [
+            ("thoughts", "Let"),
+            ("response", "Hi"),
+            ("thoughts", "Let me"),
+            ("thoughts", "Let me see"),
+            ("response", "Hi there"),
+            ("response", "Bye"),
+            ("thoughts", "Let me see"),
+        ]
+        output, namespace = self.run_example(self.socket_events(updates))
+        self.assertEqual(
+            output,
+            "Let\n[response]\nHi\n[thoughts]\n me see\n[response]\n there"
+            "\n[response]\nBye\n\nComplete!\n",
+        )
+        self.assertEqual(
+            namespace["responses"], {"thoughts": "Let me see", "response": "Bye"}
+        )
+
+    def test_progress_example_with_the_default_stream(self):
+        events = self.socket_events(
+            [("thoughts", "Hm"), ("data", {"a": [1]}), ("thoughts", "Hmm")]
+        )
+        output, namespace = self.run_example(events, "Streaming with Progress Tracking")
+        expected = {"thoughts": "Hmm", "data": {"a": [1]}}
+        self.assertEqual(namespace["result_buffer"], expected)
+        self.assertIn(f"All results: {expected}", output)
+        self.assertNotIn("Progress:", output)
+
+    def test_progress_example_with_progress_and_result_events(self):
+        progress = {"blockPosition": 1, "blocksToExitBlock": 2}
+        events = [
+            {"type": "progress", "data": progress},
+            {"type": "result", "socket": "image", "data": "picture"},
+        ] + self.socket_events([("text", "Hi")])
+        output, namespace = self.run_example(events, "Streaming with Progress Tracking")
+        self.assertEqual(namespace["result_buffer"], {"image": "picture", "text": "Hi"})
+        self.assertIn("Progress: 1/2 blocks", output)
+        self.assertIn("Received result from image", output)
 
 
 if __name__ == "__main__":

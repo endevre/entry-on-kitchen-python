@@ -159,6 +159,10 @@ The `data` of a `"delta"` event is a list of operations, not text. Pass it to
 `apply_delta` to rebuild the output of that socket. See
 [Streaming LLM Responses](#streaming-llm-responses).
 
+With the default stream, outputs arrive as `"delta"` events. `"progress"` and
+`"result"` events are only sent when the recipe's stream includes them, so do
+not rely on them.
+
 **Example:**
 ```python
 for event in client.stream(
@@ -169,10 +173,12 @@ for event in client.stream(
     event_type = event["type"]
 
     if event_type == "progress":
+        # Only when the recipe's stream includes progress events
         data = event["data"]
         print(f"Progress: {data['blockPosition']}/{data['blocksToExitBlock']}")
 
     elif event_type == "result":
+        # Only when the recipe's stream includes result events
         socket = event["socket"]
         data = event["data"]
         print(f"Result from {socket}: {data}")
@@ -246,12 +252,19 @@ print(f"Result: {result.get('result')}")
 
 ### Streaming with Progress Tracking
 
+With the default stream, outputs arrive as `"delta"` events, which this example
+rebuilds into one value for each socket. Progress events are only sent when the
+recipe's stream includes them; the example works with and without them.
+
 ```python
+import json
+
 from entry_on_kitchen import EntryCodeAuthorization, KitchenClient
 
 client = KitchenClient(authorization=EntryCodeAuthorization("your-auth-code"))
 
-result_buffer = {}
+texts = {}  # JSON text rebuilt so far, by socket
+result_buffer = {}  # finished values, by socket
 
 for event in client.stream(
     recipe_id="my-recipe",
@@ -264,6 +277,10 @@ for event in client.stream(
         total = event["data"]["blocksToExitBlock"]
         print(f"\rProgress: {block}/{total} blocks", end="", flush=True)
 
+    elif event["type"] == "delta":
+        socket = event["socket"]
+        texts[socket] = client.apply_delta(texts.get(socket, ""), event["data"])
+
     elif event["type"] == "result":
         # Store results
         socket = event["socket"]
@@ -271,6 +288,9 @@ for event in client.stream(
         print(f"\nReceived result from {socket}")
 
     elif event["type"] == "end":
+        for socket, text in texts.items():
+            if text:
+                result_buffer[socket] = json.loads(text)
         print("\nExecution complete!")
         print(f"Final result: {event['data']}")
 
@@ -289,6 +309,7 @@ client = KitchenClient(authorization=EntryCodeAuthorization("your-auth-code"))
 texts = {}  # JSON text rebuilt so far, by socket
 printed = {}  # text already printed, by socket
 responses = {}  # finished values, by socket
+current = None  # socket printed last
 
 for event in client.stream(
     recipe_id="llm-recipe",
@@ -304,13 +325,19 @@ for event in client.stream(
             value = json.loads(texts[socket])
         except json.JSONDecodeError:
             continue
-        if isinstance(value, str):
+        if isinstance(value, str) and value != printed.get(socket, ""):
             shown = printed.get(socket, "")
-            if not value.startswith(shown):
-                print()  # Earlier text changed: print it again from the start
+            rewritten = not value.startswith(shown)
+            if rewritten:  # Earlier text changed: print it again from the start
                 shown = ""
+            # Name the socket when the output moves to another one
+            if current not in (None, socket) or (rewritten and len(printed) > 1):
+                print(f"\n[{socket}]")
+            elif rewritten:
+                print()
             print(value[len(shown):], end="", flush=True)
             printed[socket] = value
+            current = socket
 
     elif event["type"] == "end":
         responses = {socket: json.loads(text) for socket, text in texts.items() if text}
