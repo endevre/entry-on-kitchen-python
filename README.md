@@ -89,6 +89,9 @@ Bearer requests are retried at most once after HTTP 401 or the Runner's exact
 stream event has been emitted. Generic 403 responses and static entry-code
 requests are never retried.
 
+No request that carries a code or token follows a redirect: a 3xx answer raises
+`requests.HTTPError`.
+
 ### Methods
 
 #### `sync(recipe_id, entry_id, body, use_kitchen_billing=False, llm_override=None, api_key_override=None, headers=None, thinking_override=None, timeout=None)`

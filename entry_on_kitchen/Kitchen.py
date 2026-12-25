@@ -72,6 +72,21 @@ def _read(parts: Iterable[Any]) -> Iterator[Any]:
 _MALFORMED = object()
 
 
+def _refuse_redirect(response: Any, **_: Any) -> None:
+    """Raise for a 3xx answer to a request that carries credentials.
+
+    Run as a response hook, so that requests never reads the Location header:
+    for a malformed one it raises errors of other kinds.
+    """
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise requests.HTTPError(
+            f"The server answered with a redirect (status {response.status_code}), which is "
+            "not followed because the request carries credentials",
+            response=response,
+        )
+
+
 def _authorization_header_value(value: Any) -> Any:
     """Trim a credential, or answer ``_MALFORMED`` if it cannot be sent.
 
@@ -353,6 +368,8 @@ class KitchenClient:
                 "headers": self._get_headers(
                     headers, force_refresh=force_refresh or attempt == 1
                 ),
+                "allow_redirects": False,
+                "hooks": {"response": _refuse_redirect},
             }
             if stream:
                 request_kwargs["stream"] = True
