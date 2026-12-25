@@ -190,6 +190,44 @@ class StreamReadingTests(unittest.TestCase):
                 with self.assertRaises(UnicodeDecodeError):
                     self.read("stream", data, framing)
 
+    def test_events_before_an_invalid_byte_arrive(self):
+        good = b"\xef\xbb\xbf" + line(EVENTS[0]) + line({"data": "\u20ac"})
+        data = good + b"data: \xff\n\n"
+        cut = good.index("\u20ac".encode("utf-8")) + 1  # inside a character
+        for parts in ([data], [data[:cut], data[cut:]], [good + b"\xe2", b"x"]):
+            for framing in FRAMINGS:
+                with self.subTest(framing=framing, parts=len(parts)):
+                    server, client = self.serve(parts, framing)
+                    server.go.release(len(parts))
+                    received = []
+                    with self.assertRaises(UnicodeDecodeError):
+                        for event in client.stream("recipe", "entry", {}, timeout=WAIT):
+                            received.append(event)
+                    self.assertEqual(received, [EVENTS[0], {"data": "\u20ac"}])
+
+    def test_events_before_broken_compression_arrive(self):
+        good = b"".join(line(event) for event in EVENTS)
+        packer = zlib.compressobj(wbits=31)
+        flushed = packer.compress(good) + packer.flush(zlib.Z_SYNC_FLUSH)
+        packer = zlib.compressobj(wbits=31)
+        finished = packer.compress(good) + packer.flush()
+        bodies = {
+            "bad block": flushed + b"\x07\xff\xff\xff",
+            "bad checksum": finished[:-8] + bytes(8),
+        }
+        for name, body in bodies.items():
+            for framing in FRAMINGS:
+                with self.subTest(name, framing=framing):
+                    server, client = self.serve([body], framing)
+                    head = server.head()
+                    server.head = lambda: head.replace(
+                        b"\r\n\r\n", b"\r\nContent-Encoding: gzip\r\n\r\n"
+                    )
+                    stream = client.stream("recipe", "entry", {}, timeout=WAIT)
+                    self.assertEqual(
+                        self.error_of(stream), (EVENTS, requests.exceptions.ContentDecodingError)
+                    )
+
     def test_broken_connection(self):
         for method in METHODS:
             for framing in ("chunked", "length"):
