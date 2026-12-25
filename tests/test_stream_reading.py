@@ -1,5 +1,6 @@
 """How stream() and stream_raw() read an answer, against a server on 127.0.0.1."""
 
+import io
 import json
 import socket
 import threading
@@ -280,6 +281,40 @@ class StreamReadingTests(unittest.TestCase):
                 parts = [line(event) for event in EVENTS]
                 received = self.read(method, parts, "chunked", coding="identity, chunked")
                 self.assertEqual(received, self.expected(method, EVENTS))
+
+    def test_raw_file_without_read1(self):
+        class File:
+            def __init__(self, data):
+                self.data = io.BytesIO(data)
+                self.read = self.data.read
+                self.close = self.data.close
+
+            @property
+            def closed(self):
+                return self.data.closed
+
+        client = KitchenClient(EntryCodeAuthorization("made-up-code"))
+        for method in METHODS:
+            with self.subTest(method=method):
+                response = requests.Response()
+                response.status_code = 200
+                body = File(b"".join(line(event) for event in EVENTS))
+                response.raw = urllib3.HTTPResponse(body=body, preload_content=False)
+                with patch("entry_on_kitchen.Kitchen.requests.post", return_value=response):
+                    received = list(getattr(client, method)("recipe", "entry", {}))
+                self.assertEqual(received, self.expected(method, EVENTS))
+
+    @unittest.skipUnless(hasattr(urllib3.HTTPResponse, "read1"), "urllib3 without read1")
+    def test_a_normal_stream_is_not_read_through_iter_content(self):
+        for method in METHODS:
+            for framing in FRAMINGS:
+                with self.subTest(method=method, framing=framing):
+                    parts = [line(event) for event in EVENTS]
+                    with patch.object(
+                        requests.Response, "iter_content", side_effect=AssertionError
+                    ):
+                        received = self.read(method, parts, framing)
+                    self.assertEqual(received, self.expected(method, EVENTS))
 
     def test_connection_is_closed_when_the_caller_stops(self):
         for method in METHODS:

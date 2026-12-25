@@ -85,6 +85,10 @@ def _read1(response: Any) -> Optional[Callable[..., bytes]]:
             return None
     except (TypeError, ValueError):
         return None
+    # urllib3 calls read1 on the file below it, which a custom adapter or a test
+    # double may not have.
+    if not hasattr(getattr(raw, "_fp", None), "read1"):
+        return None
     # read1 leaves the chunks to http.client, which takes them apart only if
     # "chunked" is the whole Transfer-Encoding.
     if getattr(raw, "chunked", False) and not getattr(getattr(raw, "_fp", None), "chunked", False):
