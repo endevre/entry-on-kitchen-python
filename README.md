@@ -116,6 +116,9 @@ Dictionary containing:
 - `error`: Error message (if failed)
 - `exitBlock`: Exit block information
 
+An answer that is empty or not JSON gives `status` `"error"` with `error` and
+`_statusCode`, or raises `requests.HTTPError` if its status is an error.
+
 **Example:**
 ```python
 result = client.sync(

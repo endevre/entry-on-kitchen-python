@@ -465,7 +465,12 @@ class KitchenClient:
             return result
         except Exception:
             response.raise_for_status()
-            return None
+            return {
+                "status": "error",
+                "error": f"The server answered with status {response.status_code} "
+                "but without a usable JSON answer",
+                "_statusCode": response.status_code,
+            }
 
     def run_with_tools(
         self,
