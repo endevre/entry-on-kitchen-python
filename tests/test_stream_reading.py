@@ -5,9 +5,10 @@ import socket
 import threading
 import unittest
 import zlib
+from unittest.mock import patch
 
 import requests
-
+import urllib3
 from entry_on_kitchen import EntryCodeAuthorization, KitchenClient
 from entry_on_kitchen.Kitchen import _lines
 
@@ -24,7 +25,19 @@ def line(event):
 class Server:
     """Answer one request with ``parts``, holding each back until it is let go."""
 
-    def __init__(self, parts, framing, compressed=False, content_type=True, cut=False, hang=False):
+    def __init__(
+        self,
+        parts,
+        framing,
+        compressed=False,
+        content_type=True,
+        cut=False,
+        hang=False,
+        status=200,
+        coding="chunked",
+    ):
+        self.status = status
+        self.coding = coding  # the Transfer-Encoding of a chunked answer
         if compressed:
             # One gzip stream, flushed after each part, as a server streams it.
             packer = zlib.compressobj(wbits=31)
@@ -47,19 +60,25 @@ class Server:
         self.thread.start()
 
     def head(self):
-        lines = ["HTTP/1.1 200 OK", "Connection: close"]
+        lines = ["HTTP/1.1 {} OK".format(self.status), "Connection: close"]
         if self.content_type:
             lines.append("Content-Type: text/event-stream")
         if self.compressed:
             lines.append("Content-Encoding: gzip")
         if self.framing == "chunked":
-            lines.append("Transfer-Encoding: chunked")
+            lines.append("Transfer-Encoding: " + self.coding)
         elif self.framing == "length":
             length = sum(map(len, self.parts)) + (100 if self.cut else 0)
             lines.append("Content-Length: {}".format(length))
         return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
     def run(self):
+        try:
+            self.answer()
+        except OSError:
+            pass  # the client closed first
+
+    def answer(self):
         connection, _ = self.socket.accept()
         with connection:
             request = b""
@@ -179,12 +198,88 @@ class StreamReadingTests(unittest.TestCase):
                     stream = getattr(client, method)("recipe", "entry", {}, timeout=WAIT)
                     self.assertEqual(next(stream), self.expected(method, EVENTS)[0])
                     # requests with urllib3 1.26 does not check the announced length.
-                    if framing == "length" and requests.packages.urllib3.__version__ < "2":
+                    if framing == "length" and urllib3.__version__ < "2":
                         continue
                     with self.assertRaises(
                         (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
                     ):
                         next(stream)
+
+    def error_of(self, stream):
+        """Read on until it fails; give what came and the type of the error."""
+        received = []
+        try:
+            for item in stream:
+                received.append(item)
+        except requests.RequestException as error:
+            return received, type(error)
+        return received, None
+
+    def test_events_in_an_unfinished_chunk_arrive(self):
+        # The announced chunk is longer than what is sent.
+        sent = b"".join(line(event) for event in EVENTS)
+        head = b"%x\r\n" % (len(sent) + 50)
+        for method in METHODS:
+            for hang, error in ((False, requests.exceptions.ChunkedEncodingError),
+                                (True, requests.ReadTimeout)):
+                with self.subTest(method=method, hang=hang):
+                    server, client = self.serve([head + sent], "close", hang=hang)
+                    server.head = lambda: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    stream = getattr(client, method)("recipe", "entry", {}, timeout=0.5)
+                    self.assertEqual(
+                        self.error_of(stream), (self.expected(method, EVENTS), error)
+                    )
+
+    def test_broken_compression(self):
+        for method in METHODS:
+            for framing in FRAMINGS:
+                with self.subTest(method=method, framing=framing):
+                    server, client = self.serve([b"this is not gzip\n"], framing)
+                    head = server.head()
+                    server.head = lambda: head.replace(
+                        b"\r\n\r\n", b"\r\nContent-Encoding: gzip\r\n\r\n"
+                    )
+                    stream = getattr(client, method)("recipe", "entry", {}, timeout=WAIT)
+                    self.assertEqual(
+                        self.error_of(stream), ([], requests.exceptions.ContentDecodingError)
+                    )
+
+    def test_body_that_is_already_read(self):
+        # For a status other than 200 the client looks at the JSON first.
+        for method in METHODS:
+            for framing in FRAMINGS:
+                with self.subTest(method=method, framing=framing):
+                    client_events = [line(event) for event in EVENTS]
+                    server, client = self.serve(client_events, framing, status=201)
+                    server.go.release(len(client_events))
+                    client.authorization.can_refresh = True
+                    received = list(getattr(client, method)("recipe", "entry", {}, timeout=WAIT))
+                    self.assertEqual(received, self.expected(method, EVENTS))
+
+    def test_chunked_among_other_transfer_codings(self):
+        for method in METHODS:
+            with self.subTest(method=method):
+                parts = [line(event) for event in EVENTS]
+                received = self.read(method, parts, "chunked", coding="identity, chunked")
+                self.assertEqual(received, self.expected(method, EVENTS))
+
+    def test_connection_is_closed_when_the_caller_stops(self):
+        for method in METHODS:
+            with self.subTest(method=method):
+                server, client = self.serve([line(event) for event in EVENTS], "chunked")
+                responses = []
+                post = requests.post
+
+                def keep(*args, **kwargs):
+                    responses.append(post(*args, **kwargs))
+                    return responses[-1]
+
+                with patch("entry_on_kitchen.Kitchen.requests.post", keep):
+                    stream = getattr(client, method)("recipe", "entry", {}, timeout=WAIT)
+                    next(stream)
+                    stream.close()
+                server.go.release()
+                self.assertTrue(responses[0].raw.closed or responses[0].raw.isclosed())
 
     def test_read_timeout(self):
         for method in METHODS:
