@@ -159,7 +159,14 @@ Dictionary objects representing stream events with keys:
 - `"result"`: Output data from blocks
 - `"delta"`: Incremental content updates (for streaming LLM responses)
 - `"info"`: Informational messages
-- `"end"`: Final result (marks completion)
+- `"end"`: Final event of a run, successful or not
+- `"error"`: The run failed
+
+A run failed when the event's `type` is `"error"`, or it is an `"end"` whose
+`statusCode` is not 200. The reason is `data["error"]`; if `data` is plain text
+or has no `error` field, show `data` itself. Such an event is always the last
+one. An HTTP error status instead of a stream raises `requests.HTTPError` before
+any event.
 
 The `data` of a `"delta"` event is a list of operations, not text. Pass it to
 `apply_delta` to rebuild the output of that socket. See
@@ -193,6 +200,11 @@ for event in client.stream(
         socket = event["socket"]
         delta = event["data"]
         print(f"Delta update for {socket}: {delta}")
+
+    elif event_type == "error" or (event_type == "end" and event.get("statusCode", 200) != 200):
+        data = event["data"]
+        reason = data.get("error") or data if isinstance(data, dict) else data
+        print(f"Failed: {reason}")
 
     elif event_type == "end":
         print("Complete!")
@@ -323,6 +335,11 @@ for event in client.stream(
         result_buffer[socket] = event["data"]
         print(f"\nReceived result from {socket}")
 
+    elif event["type"] == "error" or (event["type"] == "end" and event.get("statusCode", 200) != 200):
+        data = event["data"]
+        reason = data.get("error") or data if isinstance(data, dict) else data
+        print(f"\nExecution failed: {reason}")
+
     elif event["type"] == "end":
         for socket, text in texts.items():
             if text:
@@ -374,6 +391,11 @@ for event in client.stream(
             print(value[len(shown):], end="", flush=True)
             printed[socket] = value
             current = socket
+
+    elif event["type"] == "error" or (event["type"] == "end" and event.get("statusCode", 200) != 200):
+        data = event["data"]
+        reason = data.get("error") or data if isinstance(data, dict) else data
+        print(f"\n\nFailed: {reason}")
 
     elif event["type"] == "end":
         responses = {socket: json.loads(text) for socket, text in texts.items() if text}
