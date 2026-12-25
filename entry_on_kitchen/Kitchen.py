@@ -6,13 +6,17 @@ receiving real-time streaming updates.
 """
 
 import codecs
+import inspect
 import json
 import re
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional
+import socket
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
 
 import requests
+from urllib3.exceptions import DecodeError, ProtocolError, ReadTimeoutError, SSLError
 
-from .auth import Authorization
+from .auth import Authorization, AuthorizationError
 from .tools import (
     create_tool_error,
     create_tool_result,
@@ -27,6 +31,170 @@ _THINKING_LEVELS = frozenset(("off", "low", "medium", "high", "xhigh", "max"))
 _AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid"
 _AUTHORIZATION_HEADER_NAMES = frozenset(("authorization", "x-entry-auth-code"))
 _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
+# str.splitlines also cuts at characters that a JSON string may hold, such as U+2028.
+_LINE_END = re.compile(r"[\r\n]")
+_READ_SIZE = 64 * 1024  # the most that is taken from a response in one read
+# A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
+_UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
+
+# Seconds, or a (connect, read) pair, as requests takes them.
+Timeout = Union[float, Tuple[Optional[float], Optional[float]]]
+
+
+@contextmanager
+def _raising_timeouts() -> Iterator[None]:
+    """Raise a Timeout where requests raises ConnectionError for running out of time."""
+    try:
+        yield
+    except requests.ConnectionError as error:
+        reason = error.args[0] if error.args else None
+        details = {"request": error.request, "response": error.response}
+        if isinstance(reason, ReadTimeoutError):  # while reading the body
+            raise requests.ReadTimeout(reason, **details) from error
+        # While sending the request. A time-out of the operating system's own
+        # has an error number and stays a connection error.
+        cause = reason.args[-1] if isinstance(reason, ProtocolError) else None
+        if isinstance(cause, socket.timeout) and cause.errno is None:
+            raise requests.Timeout(reason, **details) from error
+        raise
+
+
+def _send(send: Callable[..., Any], url: str, timeout: Optional[Timeout], **kwargs: Any) -> Any:
+    """Make one request, with a time limit only if the caller set one."""
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    with _raising_timeouts():
+        return send(url, **kwargs)
+
+
+def _read(parts: Iterable[Any]) -> Iterator[Any]:
+    """Iterate over a response body that is still arriving."""
+    with _raising_timeouts():
+        yield from parts
+
+
+def _read1(response: Any) -> Optional[Callable[..., bytes]]:
+    """``response.raw.read1``, if the body can be read with it (urllib3 2)."""
+    # requests already holds the body: it has been read from raw.
+    if getattr(response, "_content_consumed", False) is True:
+        return None
+    raw = getattr(response, "raw", None)
+    read1 = getattr(raw, "read1", None)
+    try:
+        if "decode_content" not in inspect.signature(read1).parameters:
+            return None
+    except (TypeError, ValueError):
+        return None
+    # urllib3 calls read1 on the file below it, which a custom adapter or a test
+    # double may not have.
+    if not hasattr(getattr(raw, "_fp", None), "read1"):
+        return None
+    # read1 leaves the chunks to http.client, which takes them apart only if
+    # "chunked" is the whole Transfer-Encoding.
+    if getattr(raw, "chunked", False) and not getattr(getattr(raw, "_fp", None), "chunked", False):
+        return None
+    return read1
+
+
+def _chunks(response: Any) -> Iterator[Any]:
+    """The body of a response, each part as soon as it has arrived."""
+    read1 = _read1(response)
+    if read1 is None:
+        # Byte by byte (the default): for a larger size, or for None, requests
+        # would wait until that much, the chunk or the end has arrived.
+        yield from response.iter_content()
+        return
+    # The errors are turned into those of requests, as iter_content does it.
+    try:
+        while True:
+            data = read1(_READ_SIZE, decode_content=True)
+            if not data:
+                return
+            yield data
+    except ProtocolError as error:
+        raise requests.exceptions.ChunkedEncodingError(error)
+    except DecodeError as error:
+        raise requests.exceptions.ContentDecodingError(error)
+    except ReadTimeoutError as error:
+        raise requests.ConnectionError(error)
+    except SSLError as error:
+        raise requests.exceptions.SSLError(error)
+
+
+def _text(response: Any, errors: str = "strict") -> Iterator[str]:
+    """Decode a response body as UTF-8, each piece as soon as it has arrived.
+
+    With ``errors="replace"``, invalid bytes and a character cut off at the end
+    become U+FFFD. Otherwise invalid bytes raise and a cut off end is dropped.
+    """
+    # Incremental decoding: a multi-byte character may span chunks. Like
+    # TextDecoder, "utf-8-sig" drops a leading byte order mark.
+    decoder = codecs.getincrementaldecoder("utf-8-sig")(errors)
+    for chunk in _read(_chunks(response)):
+        if chunk:
+            try:
+                text = decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
+            except UnicodeDecodeError as error:
+                # What stands before the bad byte can hold whole events: give it
+                # first. error.object includes bytes kept from the last piece.
+                yield error.object[: error.start].decode("utf-8")
+                raise
+            yield text
+    if errors == "replace":
+        yield decoder.decode(b"", True)
+
+
+def _lines(texts: Iterable[str]) -> Iterator[str]:
+    """Split text that arrives in pieces into lines at CR, LF and CRLF.
+
+    CR and LF each end a line, so a CRLF also gives an empty line, wherever the
+    pieces are cut. The caller has to skip empty lines.
+    """
+    pending: List[str] = []  # the pieces of the unfinished line, joined only once
+    for text in texts:
+        first, *rest = _LINE_END.split(text)
+        pending.append(first)
+        if rest:
+            yield "".join(pending)
+            yield from rest[:-1]
+            pending = [rest[-1]]
+    yield "".join(pending)
+
+
+_MALFORMED = object()
+
+
+def _refuse_redirect(response: Any, **_: Any) -> None:
+    """Raise for a 3xx answer to a request that carries credentials.
+
+    Run as a response hook, so that requests never reads the Location header:
+    for a malformed one it raises errors of other kinds.
+    """
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise requests.HTTPError(
+            f"The server answered with a redirect (status {response.status_code}), which is "
+            "not followed because the request carries credentials",
+            response=response,
+        )
+
+
+def _authorization_header_value(value: Any) -> Any:
+    """Trim a credential, or answer ``_MALFORMED`` if it cannot be sent.
+
+    The HTTP library's own errors quote the whole value, so check it first.
+    This does not raise: the traceback would keep the value in its locals.
+    """
+    if value is None:  # requests leaves such a header out
+        return None
+    if isinstance(value, (str, bytes)):
+        value = value.strip(" \t\r\n" if isinstance(value, str) else b" \t\r\n")
+        text = value if isinstance(value, str) else value.decode("latin-1")
+        # requests also refuses a str that starts with U+0085 or U+00A0.
+        refused_start = isinstance(value, str) and value[:1].isspace()
+        if not refused_start and not _UNSENDABLE_HEADER_CHARACTER.search(text):
+            return value
+    return _MALFORMED
 
 
 class KitchenClient:
@@ -88,7 +256,23 @@ class KitchenClient:
         for key in list(request_headers):
             if str(key).lower() in _AUTHORIZATION_HEADER_NAMES:
                 del request_headers[key]
-        request_headers.update(self.authorization.get_headers(force_refresh=force_refresh))
+        auth_headers = dict(self.authorization.get_headers(force_refresh=force_refresh))
+        malformed = None
+        for name, value in auth_headers.items():
+            value = _authorization_header_value(value)
+            if value is _MALFORMED:
+                is_entry_code = str(name).lower() == "x-entry-auth-code"
+                malformed = "entry code" if is_entry_code else "authorization token"
+                break
+            request_headers[name] = value
+
+        if malformed:
+            # Error trackers record local variables, so hold no credential here.
+            del auth_headers, request_headers
+            raise AuthorizationError(
+                f"Malformed {malformed}: it contains a line break or another character "
+                "that a header cannot carry"
+            )
         return request_headers
 
     def _get_base_url(self) -> str:
@@ -106,6 +290,18 @@ class KitchenClient:
     ) -> str:
         """Prepare a request body and apply optional Kitchen overrides."""
         body_obj = json.loads(body) if isinstance(body, str) else json.loads(json.dumps(body))
+
+        has_override = (
+            use_kitchen_billing
+            or llm_override
+            or (thinking_override is not None and str(thinking_override).strip() != "")
+            or (api_key_override and isinstance(api_key_override, dict))
+        )
+        # An override can only be added to an object: the given data would be lost.
+        if has_override and body_obj is not None and not isinstance(body_obj, dict):
+            raise ValueError(
+                "The body must be an object to take an override, not a list, a text or a number"
+            )
 
         if use_kitchen_billing:
             if isinstance(body_obj, dict):
@@ -208,7 +404,10 @@ class KitchenClient:
 
     def _response_json(self, response: Any) -> Any:
         try:
-            return response.json()
+            with _raising_timeouts():
+                return response.json()
+        except requests.Timeout:
+            raise
         except Exception:
             return None
 
@@ -256,6 +455,7 @@ class KitchenClient:
         stream: bool = False,
         force_refresh: bool = False,
         retry_auth: bool = True,
+        timeout: Optional[Timeout] = None,
     ) -> Any:
         """POST with one bounded bearer-auth recovery attempt.
 
@@ -272,11 +472,13 @@ class KitchenClient:
                 "headers": self._get_headers(
                     headers, force_refresh=force_refresh or attempt == 1
                 ),
+                "allow_redirects": False,
+                "hooks": {"response": _refuse_redirect},
             }
             if stream:
                 request_kwargs["stream"] = True
 
-            response = requests.post(url, **request_kwargs)
+            response = _send(requests.post, url, timeout, **request_kwargs)
             if (
                 retry_auth
                 and not force_refresh
@@ -290,18 +492,22 @@ class KitchenClient:
         # The loop always returns; keep a defensive error for type checkers.
         raise RuntimeError("unreachable authorization retry state")
 
-    def _fetch_final_payload(self, ref: Dict[str, Any]) -> Dict[str, Any]:
+    def _fetch_final_payload(
+        self, ref: Dict[str, Any], timeout: Optional[Timeout] = None
+    ) -> Dict[str, Any]:
         url = ref.get("url")
         if not url:
             raise ValueError("Final payload reference does not include a URL")
 
         # Signed final-payload URLs carry their own authorization and must not
         # receive Kitchen credentials.
-        response = requests.get(url)
+        response = _send(requests.get, url, timeout)
         response.raise_for_status()
         return response.json()
 
-    def _hydrate_terminal_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+    def _hydrate_terminal_event(
+        self, event: Dict[str, Any], timeout: Optional[Timeout] = None
+    ) -> Dict[str, Any]:
         if event.get("type") not in ("end", "error"):
             return event
 
@@ -321,7 +527,7 @@ class KitchenClient:
         if has_inline_payload or not self._is_final_payload_ref(ref):
             return event
 
-        return {**event, "data": self._fetch_final_payload(ref)}
+        return {**event, "data": self._fetch_final_payload(ref, timeout)}
 
     def sync(
         self,
@@ -333,8 +539,14 @@ class KitchenClient:
         api_key_override: Dict[str, Dict[str, str]] = None,
         headers: Dict[str, str] = None,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Dict[str, Any]:
-        """Execute a recipe synchronously."""
+        """Execute a recipe synchronously.
+
+        ``timeout`` is seconds, or a ``(connect, read)`` pair, as in requests;
+        running out of it raises ``requests.exceptions.Timeout``. Without it
+        there is no limit.
+        """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(
             body,
@@ -344,7 +556,7 @@ class KitchenClient:
             thinking_override,
         )
         url = f"{base_url}/{recipe_id}/{entry_id}/sync"
-        response = self._post(url, stringified_body, headers=headers)
+        response = self._post(url, stringified_body, headers=headers, timeout=timeout)
 
         try:
             result = response.json()
@@ -357,7 +569,12 @@ class KitchenClient:
             return result
         except Exception:
             response.raise_for_status()
-            return None
+            return {
+                "status": "error",
+                "error": f"The server answered with status {response.status_code} "
+                "but without a usable JSON answer",
+                "_statusCode": response.status_code,
+            }
 
     def run_with_tools(
         self,
@@ -374,12 +591,18 @@ class KitchenClient:
         on_tool_call: Callable[[Dict[str, Any]], Any] = None,
         on_tool_result: Callable[[Dict[str, Any]], Any] = None,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Dict[str, Any]:
-        """Execute a recipe and automatically satisfy external LLM tool calls."""
+        """Execute a recipe and automatically satisfy external LLM tool calls.
+
+        ``timeout`` applies to each request, as in :meth:`sync`.
+        """
         current_body = with_tools(body, tools)
         last_response = None
+        # Only when given, so that a sync() overridden without it still works.
+        limit = {} if timeout is None else {"timeout": timeout}
 
-        for _ in range(max_tool_iterations):
+        for iteration in range(max_tool_iterations):
             # sync() acquires the current authorization immediately before each
             # iteration, including every continuation request.
             response = self.sync(
@@ -391,12 +614,16 @@ class KitchenClient:
                 api_key_override=api_key_override,
                 headers=headers,
                 thinking_override=thinking_override,
+                **limit,
             )
             last_response = response
 
             request = get_tool_call_request(response)
             if not request:
                 return response
+            # No request would carry the results of the last round.
+            if iteration == max_tool_iterations - 1:
+                break
 
             tool_results = []
             for tool_call in request.get("tool_calls", []):
@@ -415,6 +642,9 @@ class KitchenClient:
                 else:
                     try:
                         output = handler(tool_call.get("arguments", {}), tool_call)
+                        # Fails here, as this call's error, for a result that cannot be sent.
+                        # NaN and Infinity are not JSON, though dumps writes them by default.
+                        json.dumps(output, allow_nan=False)
                         tool_result = create_tool_result(
                             tool_call_id=tool_call.get("id"), name=name, output=output
                         )
@@ -503,15 +733,7 @@ class KitchenClient:
 
     def _iter_response_events(self, response: Any) -> Iterator[Dict[str, Any]]:
         """Parse SSE and concatenated JSON response chunks into events."""
-        # Incremental decoding: a multi-byte character may span chunks. Like
-        # TextDecoder, "utf-8-sig" drops a leading byte order mark.
-        decoder = codecs.getincrementaldecoder("utf-8-sig")()
-        texts = (
-            decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
-            for chunk in response.iter_content()
-            if chunk
-        )
-        for value in self._split_stream_values(texts):
+        for value in self._split_stream_values(_text(response)):
             event = self._parse_stream_event(value)
             if event:
                 yield event
@@ -526,8 +748,13 @@ class KitchenClient:
         api_key_override: Dict[str, Dict[str, str]] = None,
         headers: Dict[str, str] = None,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Iterator[Dict[str, Any]]:
-        """Execute a recipe with streaming responses."""
+        """Execute a recipe with streaming responses.
+
+        ``timeout`` applies to each request, as in :meth:`sync`; its read limit
+        is the longest silence, not the duration of the stream.
+        """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(
             body,
@@ -546,6 +773,7 @@ class KitchenClient:
                 stream=True,
                 force_refresh=attempt == 1,
                 retry_auth=False,
+                timeout=timeout,
             )
             retry_before_event = False
             yielded_event = False
@@ -568,7 +796,7 @@ class KitchenClient:
                         break
 
                     yielded_event = True
-                    yield self._hydrate_terminal_event(event)
+                    yield self._hydrate_terminal_event(event, timeout)
             finally:
                 self._close_response(response)
 
@@ -582,8 +810,12 @@ class KitchenClient:
         entry_id: str,
         body: Any,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Iterator[str]:
-        """Execute a recipe with streaming responses, yielding raw JSON strings."""
+        """Execute a recipe with streaming responses, yielding raw JSON strings.
+
+        ``timeout`` works as in :meth:`stream`.
+        """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(body, thinking_override=thinking_override)
         url = f"{base_url}/{recipe_id}/{entry_id}/stream"
@@ -595,6 +827,7 @@ class KitchenClient:
                 stream=True,
                 force_refresh=attempt == 1,
                 retry_auth=False,
+                timeout=timeout,
             )
             retry_before_event = False
             yielded_event = False
@@ -605,7 +838,7 @@ class KitchenClient:
                     response.raise_for_status()
                 if retry_before_event:
                     continue
-                for line in response.iter_lines(decode_unicode=True):
+                for line in _lines(_text(response, "replace")):
                     if not line:
                         continue
                     line = line.strip()
@@ -637,26 +870,41 @@ class KitchenClient:
 
     @staticmethod
     def apply_delta(original: str, delta: List[List[Any]]) -> str:
-        """Apply delta operations to a string."""
-        result = list(original)
+        """Apply the operations of one ``delta`` event to the text so far.
+
+        Delta events rebuild an output as JSON text: a string keeps its quotes
+        and escapes. Start from ``""``, apply each event's ``data`` in order for
+        its socket, and call ``json.loads`` on the finished text. Inserted text
+        is added exactly as given.
+
+        Args:
+            original: The text rebuilt so far.
+            delta: Operations ``["i", position, text]``, ``["d", position]`` or
+                ``["d", position, length]``. Positions refer to ``original``.
+                A replacement is a delete and an insert.
+
+        Returns:
+            The new text.
+        """
+        result = original if isinstance(original, str) else "".join(original)
         offset = 0
+
+        def index(position: int) -> int:
+            # A negative position counts from the end.
+            return position if position >= 0 else max(len(result) + position, 0)
 
         for operation in delta:
             op_type = operation[0]
             if op_type == "d":
-                position = operation[1] + offset
-                length = operation[2] if len(operation) > 2 else 1
-                del result[position : position + length]
+                start = index(operation[1] + offset)
+                length = operation[2] if len(operation) == 3 else 1
+                result = result[:start] + result[start + max(length, 0) :]
                 offset -= length
             elif op_type == "i":
-                position = operation[1] + offset
+                start = index(operation[1] + offset)
                 text = operation[2]
-                if isinstance(text, str) and text.startswith('"'):
-                    try:
-                        text = json.loads(text)
-                    except Exception:
-                        pass
-                result[position:position] = list(str(text))
-                offset += len(str(text))
+                inserted = text if isinstance(text, str) else "".join(text)
+                result = "".join((result[:start], inserted, result[start:]))
+                offset += len(text)
 
-        return "".join(result)
+        return result
