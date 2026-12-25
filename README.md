@@ -91,7 +91,7 @@ requests are never retried.
 
 ### Methods
 
-#### `sync(recipe_id, entry_id, body, use_kitchen_billing=False, llm_override=None, api_key_override=None, headers=None, thinking_override=None)`
+#### `sync(recipe_id, entry_id, body, use_kitchen_billing=False, llm_override=None, api_key_override=None, headers=None, thinking_override=None, timeout=None)`
 
 Execute a recipe synchronously and wait for the complete result.
 
@@ -103,6 +103,7 @@ Execute a recipe synchronously and wait for the complete result.
 - `llm_override` (str, optional): Override the LLM model (e.g., "gpt-4", "claude-3")
 - `api_key_override` (dict, optional): Override API keys for external services
 - `thinking_override` (str, optional): Standardized runtime thinking level: `off`, `low`, `medium`, `high`, `xhigh`, or `max`
+- `timeout` (float or tuple, optional): See [Timeouts](#timeouts)
 
 **Returns:**
 Dictionary containing:
@@ -130,7 +131,7 @@ else:
     print("Error:", result["error"])
 ```
 
-#### `stream(recipe_id, entry_id, body, use_kitchen_billing=False, llm_override=None, api_key_override=None, headers=None, thinking_override=None)`
+#### `stream(recipe_id, entry_id, body, use_kitchen_billing=False, llm_override=None, api_key_override=None, headers=None, thinking_override=None, timeout=None)`
 
 Execute a recipe with real-time streaming. Yields events as they arrive.
 
@@ -142,6 +143,7 @@ Execute a recipe with real-time streaming. Yields events as they arrive.
 - `llm_override` (str, optional): Override the LLM model (e.g., "gpt-4", "claude-3")
 - `api_key_override` (dict, optional): Override API keys for external services
 - `thinking_override` (str, optional): Standardized runtime thinking level: `off`, `low`, `medium`, `high`, `xhigh`, or `max`
+- `timeout` (float or tuple, optional): See [Timeouts](#timeouts)
 
 **Yields:**
 Dictionary objects representing stream events with keys:
@@ -197,7 +199,7 @@ for event in client.stream(
         print(f"Final result: {event['data']}")
 ```
 
-#### `stream_raw(recipe_id, entry_id, body, thinking_override=None)`
+#### `stream_raw(recipe_id, entry_id, body, thinking_override=None, timeout=None)`
 
 Execute a recipe with streaming, yielding raw JSON strings. Useful for custom parsing.
 
@@ -230,6 +232,34 @@ text = KitchenClient.apply_delta(text, [["i", 3, "llo"]])
 print(text)              # "Hello"  (with the quotes)
 print(json.loads(text))  # Hello
 ```
+
+### Timeouts
+
+`sync`, `run_with_tools`, `stream` and `stream_raw` take a `timeout`: seconds,
+or a `(connect, read)` pair, with the meaning `requests` gives it. It applies to
+every request the call makes. Left out, connecting may take 10 seconds and there
+is no limit on the answer. A single number sets both.
+
+The read limit is the longest silence, not the whole duration. Set it longer
+than the longest wait between two events or, with `sync`, than the whole run.
+The connect limit also bounds the sending of the request, so raise it for a
+large body on a slow line.
+
+```python
+import requests
+
+try:
+    result = client.sync(
+        recipe_id="recipe-123",
+        entry_id="entry-456",
+        body={"message": "Hello!"},
+        timeout=(10, 600),
+    )
+except requests.exceptions.Timeout:
+    print("Gave up waiting")
+```
+
+Giving up ends the waiting, not the run on the server.
 
 ## Complete Examples
 

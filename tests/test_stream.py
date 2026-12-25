@@ -93,7 +93,9 @@ class StreamTests(unittest.TestCase):
 
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["data"], final_payload)
-        mock_get.assert_called_once_with("https://signed.example/final.json")
+        mock_get.assert_called_once_with(
+            "https://signed.example/final.json", timeout=(10, None)
+        )
 
 
 EVENTS = [

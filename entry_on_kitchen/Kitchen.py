@@ -8,9 +8,12 @@ receiving real-time streaming updates.
 import codecs
 import json
 import re
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional
+import socket
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
 
 import requests
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from .auth import Authorization, AuthorizationError
 from .tools import (
@@ -29,6 +32,41 @@ _AUTHORIZATION_HEADER_NAMES = frozenset(("authorization", "x-entry-auth-code"))
 _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
 # A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
 _UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
+
+# Seconds, or a (connect, read) pair, as requests takes them.
+Timeout = Union[float, Tuple[Optional[float], Optional[float]]]
+# A recipe can run for many minutes, so by default only connecting has a limit.
+_DEFAULT_TIMEOUT = (10, None)
+
+
+@contextmanager
+def _raising_timeouts() -> Iterator[None]:
+    """Raise a Timeout where requests raises ConnectionError for running out of time."""
+    try:
+        yield
+    except requests.ConnectionError as error:
+        reason = error.args[0] if error.args else None
+        details = {"request": error.request, "response": error.response}
+        if isinstance(reason, ReadTimeoutError):  # while reading the body
+            raise requests.ReadTimeout(reason, **details) from error
+        # While sending the request. A time-out of the operating system's own
+        # has an error number and stays a connection error.
+        cause = reason.args[-1] if isinstance(reason, ProtocolError) else None
+        if isinstance(cause, socket.timeout) and cause.errno is None:
+            raise requests.Timeout(reason, **details) from error
+        raise
+
+
+def _send(send: Callable[..., Any], url: str, timeout: Optional[Timeout], **kwargs: Any) -> Any:
+    """Make one request with the call's time limit, or the default one."""
+    with _raising_timeouts():
+        return send(url, timeout=_DEFAULT_TIMEOUT if timeout is None else timeout, **kwargs)
+
+
+def _read(parts: Iterable[Any]) -> Iterator[Any]:
+    """Iterate over a response body that is still arriving."""
+    with _raising_timeouts():
+        yield from parts
 
 
 _MALFORMED = object()
@@ -247,7 +285,10 @@ class KitchenClient:
 
     def _response_json(self, response: Any) -> Any:
         try:
-            return response.json()
+            with _raising_timeouts():
+                return response.json()
+        except requests.Timeout:
+            raise
         except Exception:
             return None
 
@@ -295,6 +336,7 @@ class KitchenClient:
         stream: bool = False,
         force_refresh: bool = False,
         retry_auth: bool = True,
+        timeout: Optional[Timeout] = None,
     ) -> Any:
         """POST with one bounded bearer-auth recovery attempt.
 
@@ -315,7 +357,7 @@ class KitchenClient:
             if stream:
                 request_kwargs["stream"] = True
 
-            response = requests.post(url, **request_kwargs)
+            response = _send(requests.post, url, timeout, **request_kwargs)
             if (
                 retry_auth
                 and not force_refresh
@@ -329,18 +371,22 @@ class KitchenClient:
         # The loop always returns; keep a defensive error for type checkers.
         raise RuntimeError("unreachable authorization retry state")
 
-    def _fetch_final_payload(self, ref: Dict[str, Any]) -> Dict[str, Any]:
+    def _fetch_final_payload(
+        self, ref: Dict[str, Any], timeout: Optional[Timeout] = None
+    ) -> Dict[str, Any]:
         url = ref.get("url")
         if not url:
             raise ValueError("Final payload reference does not include a URL")
 
         # Signed final-payload URLs carry their own authorization and must not
         # receive Kitchen credentials.
-        response = requests.get(url)
+        response = _send(requests.get, url, timeout)
         response.raise_for_status()
         return response.json()
 
-    def _hydrate_terminal_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+    def _hydrate_terminal_event(
+        self, event: Dict[str, Any], timeout: Optional[Timeout] = None
+    ) -> Dict[str, Any]:
         if event.get("type") not in ("end", "error"):
             return event
 
@@ -360,7 +406,7 @@ class KitchenClient:
         if has_inline_payload or not self._is_final_payload_ref(ref):
             return event
 
-        return {**event, "data": self._fetch_final_payload(ref)}
+        return {**event, "data": self._fetch_final_payload(ref, timeout)}
 
     def sync(
         self,
@@ -372,8 +418,14 @@ class KitchenClient:
         api_key_override: Dict[str, Dict[str, str]] = None,
         headers: Dict[str, str] = None,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Dict[str, Any]:
-        """Execute a recipe synchronously."""
+        """Execute a recipe synchronously.
+
+        ``timeout`` is seconds, or a ``(connect, read)`` pair, as in requests;
+        running out of it raises ``requests.exceptions.Timeout``. By default
+        connecting may take 10 seconds and the answer as long as it takes.
+        """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(
             body,
@@ -383,7 +435,7 @@ class KitchenClient:
             thinking_override,
         )
         url = f"{base_url}/{recipe_id}/{entry_id}/sync"
-        response = self._post(url, stringified_body, headers=headers)
+        response = self._post(url, stringified_body, headers=headers, timeout=timeout)
 
         try:
             result = response.json()
@@ -413,8 +465,12 @@ class KitchenClient:
         on_tool_call: Callable[[Dict[str, Any]], Any] = None,
         on_tool_result: Callable[[Dict[str, Any]], Any] = None,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Dict[str, Any]:
-        """Execute a recipe and automatically satisfy external LLM tool calls."""
+        """Execute a recipe and automatically satisfy external LLM tool calls.
+
+        ``timeout`` applies to each request, as in :meth:`sync`.
+        """
         current_body = with_tools(body, tools)
         last_response = None
 
@@ -430,6 +486,7 @@ class KitchenClient:
                 api_key_override=api_key_override,
                 headers=headers,
                 thinking_override=thinking_override,
+                timeout=timeout,
             )
             last_response = response
 
@@ -547,7 +604,7 @@ class KitchenClient:
         decoder = codecs.getincrementaldecoder("utf-8-sig")()
         texts = (
             decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
-            for chunk in response.iter_content()
+            for chunk in _read(response.iter_content())
             if chunk
         )
         for value in self._split_stream_values(texts):
@@ -565,8 +622,13 @@ class KitchenClient:
         api_key_override: Dict[str, Dict[str, str]] = None,
         headers: Dict[str, str] = None,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Iterator[Dict[str, Any]]:
-        """Execute a recipe with streaming responses."""
+        """Execute a recipe with streaming responses.
+
+        ``timeout`` applies to each request, as in :meth:`sync`; its read limit
+        is the longest silence, not the duration of the stream.
+        """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(
             body,
@@ -585,6 +647,7 @@ class KitchenClient:
                 stream=True,
                 force_refresh=attempt == 1,
                 retry_auth=False,
+                timeout=timeout,
             )
             retry_before_event = False
             yielded_event = False
@@ -607,7 +670,7 @@ class KitchenClient:
                         break
 
                     yielded_event = True
-                    yield self._hydrate_terminal_event(event)
+                    yield self._hydrate_terminal_event(event, timeout)
             finally:
                 self._close_response(response)
 
@@ -621,8 +684,12 @@ class KitchenClient:
         entry_id: str,
         body: Any,
         thinking_override: ThinkingLevel = None,
+        timeout: Optional[Timeout] = None,
     ) -> Iterator[str]:
-        """Execute a recipe with streaming responses, yielding raw JSON strings."""
+        """Execute a recipe with streaming responses, yielding raw JSON strings.
+
+        ``timeout`` works as in :meth:`stream`.
+        """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(body, thinking_override=thinking_override)
         url = f"{base_url}/{recipe_id}/{entry_id}/stream"
@@ -634,6 +701,7 @@ class KitchenClient:
                 stream=True,
                 force_refresh=attempt == 1,
                 retry_auth=False,
+                timeout=timeout,
             )
             retry_before_event = False
             yielded_event = False
@@ -644,7 +712,7 @@ class KitchenClient:
                     response.raise_for_status()
                 if retry_before_event:
                     continue
-                for line in response.iter_lines(decode_unicode=True):
+                for line in _read(response.iter_lines(decode_unicode=True)):
                     if not line:
                         continue
                     line = line.strip()
