@@ -119,6 +119,9 @@ Dictionary containing:
 An answer that is empty or not JSON gives `status` `"error"` with `error` and
 `_statusCode`, or raises `requests.HTTPError` if its status is an error.
 
+`run_with_tools` does not run the tools asked for in the last round that
+`max_tool_iterations` allows, since no request would carry their results.
+
 **Example:**
 ```python
 result = client.sync(

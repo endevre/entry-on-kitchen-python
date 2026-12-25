@@ -498,7 +498,7 @@ class KitchenClient:
         # Only when given, so that a sync() overridden without it still works.
         limit = {} if timeout is None else {"timeout": timeout}
 
-        for _ in range(max_tool_iterations):
+        for iteration in range(max_tool_iterations):
             # sync() acquires the current authorization immediately before each
             # iteration, including every continuation request.
             response = self.sync(
@@ -517,6 +517,9 @@ class KitchenClient:
             request = get_tool_call_request(response)
             if not request:
                 return response
+            # No request would carry the results of the last round.
+            if iteration == max_tool_iterations - 1:
+                break
 
             tool_results = []
             for tool_call in request.get("tool_calls", []):
