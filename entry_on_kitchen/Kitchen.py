@@ -73,7 +73,7 @@ def _read(parts: Iterable[Any]) -> Iterator[Any]:
         yield from parts
 
 
-def _read1(response: Any, errors: str) -> Optional[Callable[..., bytes]]:
+def _read1(response: Any) -> Optional[Callable[..., bytes]]:
     """``response.raw.read1``, if the body can be read with it (urllib3 2)."""
     # requests already holds the body: it has been read from raw.
     if getattr(response, "_content_consumed", False) is True:
@@ -89,16 +89,12 @@ def _read1(response: Any, errors: str) -> Optional[Callable[..., bytes]]:
     # "chunked" is the whole Transfer-Encoding.
     if getattr(raw, "chunked", False) and not getattr(getattr(raw, "_fp", None), "chunked", False):
         return None
-    # stream() gives every event before a broken byte of a compressed body.
-    # read1 loses those it decompresses in the same read, so it is not used.
-    if errors == "strict" and raw.headers.get("content-encoding"):
-        return None
     return read1
 
 
-def _chunks(response: Any, errors: str) -> Iterator[Any]:
+def _chunks(response: Any) -> Iterator[Any]:
     """The body of a response, each part as soon as it has arrived."""
-    read1 = _read1(response, errors)
+    read1 = _read1(response)
     if read1 is None:
         # Byte by byte (the default): for a larger size, or for None, requests
         # would wait until that much, the chunk or the end has arrived.
@@ -130,7 +126,7 @@ def _text(response: Any, errors: str = "strict") -> Iterator[str]:
     # Incremental decoding: a multi-byte character may span chunks. Like
     # TextDecoder, "utf-8-sig" drops a leading byte order mark.
     decoder = codecs.getincrementaldecoder("utf-8-sig")(errors)
-    for chunk in _read(_chunks(response, errors)):
+    for chunk in _read(_chunks(response)):
         if chunk:
             try:
                 text = decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)

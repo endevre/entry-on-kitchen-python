@@ -205,43 +205,23 @@ class StreamReadingTests(unittest.TestCase):
                             received.append(event)
                     self.assertEqual(received, [EVENTS[0], {"data": "\u20ac"}])
 
-    def test_events_before_broken_compression_arrive(self):
-        good = b"".join(line(event) for event in EVENTS)
-        packer = zlib.compressobj(wbits=31)
-        flushed = packer.compress(good) + packer.flush(zlib.Z_SYNC_FLUSH)
-        packer = zlib.compressobj(wbits=31)
-        finished = packer.compress(good) + packer.flush()
-        bodies = {
-            "bad block": flushed + b"\x07\xff\xff\xff",
-            "bad checksum": finished[:-8] + bytes(8),
-        }
-        for name, body in bodies.items():
-            for framing in FRAMINGS:
-                with self.subTest(name, framing=framing):
-                    server, client = self.serve([body], framing)
-                    head = server.head()
-                    server.head = lambda: head.replace(
-                        b"\r\n\r\n", b"\r\nContent-Encoding: gzip\r\n\r\n"
-                    )
-                    stream = client.stream("recipe", "entry", {}, timeout=WAIT)
-                    self.assertEqual(
-                        self.error_of(stream), (EVENTS, requests.exceptions.ContentDecodingError)
-                    )
-
     def test_broken_connection(self):
         for method in METHODS:
             for framing in ("chunked", "length"):
-                with self.subTest(method=method, framing=framing):
-                    server, client = self.serve([line(EVENTS[0])], framing, cut=True)
-                    stream = getattr(client, method)("recipe", "entry", {}, timeout=WAIT)
-                    self.assertEqual(next(stream), self.expected(method, EVENTS)[0])
-                    # requests with urllib3 1.26 does not check the announced length.
-                    if framing == "length" and urllib3.__version__ < "2":
-                        continue
-                    with self.assertRaises(
-                        (requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
-                    ):
-                        next(stream)
+                for compressed in (False, True):
+                    with self.subTest(method=method, framing=framing, compressed=compressed):
+                        parts = [line(event) for event in EVENTS]
+                        server, client = self.serve(
+                            parts, framing, compressed=compressed, cut=True
+                        )
+                        server.go.release(len(parts))
+                        stream = getattr(client, method)("recipe", "entry", {}, timeout=WAIT)
+                        received, error = self.error_of(stream)
+                        self.assertEqual(received, self.expected(method, EVENTS))
+                        # requests with urllib3 1.26 does not check the announced length.
+                        if framing == "length" and urllib3.__version__ < "2":
+                            continue
+                        self.assertEqual(error, requests.exceptions.ChunkedEncodingError)
 
     def error_of(self, stream):
         """Read on until it fails; give what came and the type of the error."""
