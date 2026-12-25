@@ -199,6 +199,18 @@ class KitchenClient:
         """Prepare a request body and apply optional Kitchen overrides."""
         body_obj = json.loads(body) if isinstance(body, str) else json.loads(json.dumps(body))
 
+        has_override = (
+            use_kitchen_billing
+            or llm_override
+            or (thinking_override is not None and str(thinking_override).strip() != "")
+            or (api_key_override and isinstance(api_key_override, dict))
+        )
+        # An override can only be added to an object: the given data would be lost.
+        if has_override and body_obj is not None and not isinstance(body_obj, dict):
+            raise ValueError(
+                "The body must be an object to take an override, not a list, a text or a number"
+            )
+
         if use_kitchen_billing:
             if isinstance(body_obj, dict):
                 body_obj = {**body_obj, "KITCHEN_BILLING_OVERRIDE": True}

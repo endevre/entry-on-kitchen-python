@@ -108,6 +108,9 @@ Execute a recipe synchronously and wait for the complete result.
 - `thinking_override` (str, optional): Standardized runtime thinking level: `off`, `low`, `medium`, `high`, `xhigh`, or `max`
 - `timeout` (float or tuple, optional): See [Timeouts](#timeouts)
 
+With any of the four overrides, a `body` that is a list, a text or a number
+raises `ValueError` before anything is sent.
+
 **Returns:**
 Dictionary containing:
 - `runId`: The execution run ID
