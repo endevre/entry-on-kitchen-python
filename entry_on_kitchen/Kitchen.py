@@ -551,7 +551,8 @@ class KitchenClient:
                     try:
                         output = handler(tool_call.get("arguments", {}), tool_call)
                         # Fails here, as this call's error, for a result that cannot be sent.
-                        json.dumps(output)
+                        # NaN and Infinity are not JSON, though dumps writes them by default.
+                        json.dumps(output, allow_nan=False)
                         tool_result = create_tool_result(
                             tool_call_id=tool_call.get("id"), name=name, output=output
                         )
