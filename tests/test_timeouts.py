@@ -233,7 +233,7 @@ class TimeoutTests(ServerTestCase):
         end = {"type": "end", "data": {"finalPayloadRef": {"url": "https://signed.example/f"}}}
         refused = FakeResponse(401, {})
         client = self.make_client(BearerAuthorization(lambda refresh: "made-up-token"))
-        for given, sent in ((None, (10, None)), (7, 7), (2.5, 2.5), ((3, None), (3, None))):
+        for given in (None, 7, 2.5, (3, None)):
             options = {} if given is None else {"timeout": given}
             for name in ("sync", "run_with_tools", "stream", "stream_raw"):
                 with self.subTest(timeout=given, call=name):
@@ -250,7 +250,36 @@ class TimeoutTests(ServerTestCase):
                             list(result)
                     calls = post.call_args_list + get.call_args_list
                     self.assertEqual(len(calls), 3 if name == "stream" else 2)
-                    self.assertEqual([call.kwargs["timeout"] for call in calls], [sent] * len(calls))
+                    sent = [call.kwargs.get("timeout", "not sent") for call in calls]
+                    expected = "not sent" if given is None else given
+                    self.assertEqual(sent, [expected] * len(calls))
+
+    def test_none_is_the_same_as_leaving_it_out(self):
+        with patch(
+            "entry_on_kitchen.Kitchen.requests.post",
+            return_value=FakeResponse(200, {"status": "finished"}),
+        ) as post:
+            self.client.sync("recipe", "entry", {}, timeout=None)
+        self.assertNotIn("timeout", post.call_args.kwargs)
+
+    def test_a_sync_overridden_without_a_timeout_still_runs_tools(self):
+        class Recording(KitchenClient):
+            def sync(
+                self,
+                recipe_id,
+                entry_id,
+                body,
+                use_kitchen_billing=False,
+                llm_override=None,
+                api_key_override=None,
+                headers=None,
+                thinking_override=None,
+            ):
+                return {"status": "finished"}
+
+        client = Recording(EntryCodeAuthorization("made-up-code"))
+        result = client.run_with_tools("recipe", "entry", {}, [], {})
+        self.assertEqual(result, {"status": "finished"})
 
 
 class FakeResponse:

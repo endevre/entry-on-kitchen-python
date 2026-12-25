@@ -399,9 +399,7 @@ class AuthorizationTests(unittest.TestCase):
             result = client._fetch_final_payload({"url": "https://signed.example/final.json"})
 
         self.assertEqual(result["status"], "finished")
-        mock_get.assert_called_once_with(
-            "https://signed.example/final.json", timeout=(10, None)
-        )
+        mock_get.assert_called_once_with("https://signed.example/final.json")
 
 
 if __name__ == "__main__":

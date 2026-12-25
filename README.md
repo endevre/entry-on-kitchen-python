@@ -237,13 +237,14 @@ print(json.loads(text))  # Hello
 
 `sync`, `run_with_tools`, `stream` and `stream_raw` take a `timeout`: seconds,
 or a `(connect, read)` pair, with the meaning `requests` gives it. It applies to
-every request the call makes. Left out, connecting may take 10 seconds and there
-is no limit on the answer. A single number sets both.
+every request the call makes. A single number sets both limits. There is a limit
+only when you set one: without `timeout`, or with `None` in a pair, `requests`
+waits as long as it takes.
 
 The read limit is the longest silence, not the whole duration. Set it longer
 than the longest wait between two events or, with `sync`, than the whole run.
-The connect limit also bounds the sending of the request, so raise it for a
-large body on a slow line.
+The connect limit also covers sending the request, so allow for large inputs on
+a slow line.
 
 ```python
 import requests

@@ -35,8 +35,6 @@ _UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
 
 # Seconds, or a (connect, read) pair, as requests takes them.
 Timeout = Union[float, Tuple[Optional[float], Optional[float]]]
-# A recipe can run for many minutes, so by default only connecting has a limit.
-_DEFAULT_TIMEOUT = (10, None)
 
 
 @contextmanager
@@ -58,9 +56,11 @@ def _raising_timeouts() -> Iterator[None]:
 
 
 def _send(send: Callable[..., Any], url: str, timeout: Optional[Timeout], **kwargs: Any) -> Any:
-    """Make one request with the call's time limit, or the default one."""
+    """Make one request, with a time limit only if the caller set one."""
+    if timeout is not None:
+        kwargs["timeout"] = timeout
     with _raising_timeouts():
-        return send(url, timeout=_DEFAULT_TIMEOUT if timeout is None else timeout, **kwargs)
+        return send(url, **kwargs)
 
 
 def _read(parts: Iterable[Any]) -> Iterator[Any]:
@@ -423,8 +423,8 @@ class KitchenClient:
         """Execute a recipe synchronously.
 
         ``timeout`` is seconds, or a ``(connect, read)`` pair, as in requests;
-        running out of it raises ``requests.exceptions.Timeout``. By default
-        connecting may take 10 seconds and the answer as long as it takes.
+        running out of it raises ``requests.exceptions.Timeout``. Without it
+        there is no limit.
         """
         base_url = self._get_base_url()
         stringified_body = self._prepare_body(
@@ -473,6 +473,8 @@ class KitchenClient:
         """
         current_body = with_tools(body, tools)
         last_response = None
+        # Only when given, so that a sync() overridden without it still works.
+        limit = {} if timeout is None else {"timeout": timeout}
 
         for _ in range(max_tool_iterations):
             # sync() acquires the current authorization immediately before each
@@ -486,7 +488,7 @@ class KitchenClient:
                 api_key_override=api_key_override,
                 headers=headers,
                 thinking_override=thinking_override,
-                timeout=timeout,
+                **limit,
             )
             last_response = response
 
