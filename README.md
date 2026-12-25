@@ -159,9 +159,9 @@ The `data` of a `"delta"` event is a list of operations, not text. Pass it to
 `apply_delta` to rebuild the output of that socket. See
 [Streaming LLM Responses](#streaming-llm-responses).
 
-With the default stream, outputs arrive as `"delta"` events. `"progress"` and
-`"result"` events are only sent when the recipe's stream includes them, so do
-not rely on them.
+By default, outputs arrive as `"delta"` events. `"progress"` and `"result"`
+events are only sent when the request asks for them, which this SDK does not do
+by default.
 
 **Example:**
 ```python
@@ -173,12 +173,12 @@ for event in client.stream(
     event_type = event["type"]
 
     if event_type == "progress":
-        # Only when the recipe's stream includes progress events
+        # Only sent when the request asks for progress events
         data = event["data"]
         print(f"Progress: {data['blockPosition']}/{data['blocksToExitBlock']}")
 
     elif event_type == "result":
-        # Only when the recipe's stream includes result events
+        # Only sent when the request asks for result events
         socket = event["socket"]
         data = event["data"]
         print(f"Result from {socket}: {data}")
@@ -252,9 +252,10 @@ print(f"Result: {result.get('result')}")
 
 ### Streaming with Progress Tracking
 
-With the default stream, outputs arrive as `"delta"` events, which this example
-rebuilds into one value for each socket. Progress events are only sent when the
-recipe's stream includes them; the example works with and without them.
+By default, outputs arrive as `"delta"` events, which this example rebuilds into
+one value for each socket. `"progress"` and `"result"` events are only sent when
+the request asks for them, which this SDK does not do by default. The example
+works with and without them.
 
 ```python
 import json
