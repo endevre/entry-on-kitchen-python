@@ -507,7 +507,7 @@ result = client.sync(
 
 ## Requirements
 
-- Python 3.7 or higher
+- Python 3.8 or higher
 - `requests` library
 
 ## Error Handling
