@@ -30,6 +30,8 @@ _THINKING_LEVELS = frozenset(("off", "low", "medium", "high", "xhigh", "max"))
 _AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid"
 _AUTHORIZATION_HEADER_NAMES = frozenset(("authorization", "x-entry-auth-code"))
 _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
+# str.splitlines also cuts at characters that a JSON string may hold, such as U+2028.
+_LINE_END = re.compile(r"[\r\n]")
 # A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
 _UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
 
@@ -67,6 +69,44 @@ def _read(parts: Iterable[Any]) -> Iterator[Any]:
     """Iterate over a response body that is still arriving."""
     with _raising_timeouts():
         yield from parts
+
+
+def _text(response: Any, errors: str = "strict") -> Iterator[str]:
+    """Decode a response body as UTF-8, each piece as soon as it has arrived.
+
+    With ``errors="replace"``, invalid bytes and a character cut off at the end
+    become U+FFFD. Otherwise invalid bytes raise and a cut off end is dropped.
+    """
+    # A chunked body is read chunk by chunk, each when it is there. Any other is
+    # read byte by byte (the default): for a larger size, or for None, requests
+    # would wait until that much, or the end, has arrived.
+    chunked = getattr(getattr(response, "raw", None), "chunked", False) is True
+    chunks = response.iter_content(chunk_size=None) if chunked else response.iter_content()
+    # Incremental decoding: a multi-byte character may span chunks. Like
+    # TextDecoder, "utf-8-sig" drops a leading byte order mark.
+    decoder = codecs.getincrementaldecoder("utf-8-sig")(errors)
+    for chunk in _read(chunks):
+        if chunk:
+            yield decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
+    if errors == "replace":
+        yield decoder.decode(b"", True)
+
+
+def _lines(texts: Iterable[str]) -> Iterator[str]:
+    """Split text that arrives in pieces into lines at CR, LF and CRLF.
+
+    CR and LF each end a line, so a CRLF also gives an empty line, wherever the
+    pieces are cut. The caller has to skip empty lines.
+    """
+    pending: List[str] = []  # the pieces of the unfinished line, joined only once
+    for text in texts:
+        first, *rest = _LINE_END.split(text)
+        pending.append(first)
+        if rest:
+            yield "".join(pending)
+            yield from rest[:-1]
+            pending = [rest[-1]]
+    yield "".join(pending)
 
 
 _MALFORMED = object()
@@ -641,15 +681,7 @@ class KitchenClient:
 
     def _iter_response_events(self, response: Any) -> Iterator[Dict[str, Any]]:
         """Parse SSE and concatenated JSON response chunks into events."""
-        # Incremental decoding: a multi-byte character may span chunks. Like
-        # TextDecoder, "utf-8-sig" drops a leading byte order mark.
-        decoder = codecs.getincrementaldecoder("utf-8-sig")()
-        texts = (
-            decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
-            for chunk in _read(response.iter_content())
-            if chunk
-        )
-        for value in self._split_stream_values(texts):
+        for value in self._split_stream_values(_text(response)):
             event = self._parse_stream_event(value)
             if event:
                 yield event
@@ -754,7 +786,7 @@ class KitchenClient:
                     response.raise_for_status()
                 if retry_before_event:
                     continue
-                for line in _read(response.iter_lines(decode_unicode=True)):
+                for line in _lines(_text(response, "replace")):
                     if not line:
                         continue
                     line = line.strip()

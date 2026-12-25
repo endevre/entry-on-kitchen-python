@@ -87,9 +87,6 @@ class FakeResponse:
     def iter_content(self):
         return iter(())
 
-    def iter_lines(self, decode_unicode=False):
-        return iter(())
-
     def close(self):
         pass
 

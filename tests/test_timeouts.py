@@ -297,9 +297,6 @@ class FakeResponse:
     def iter_content(self):
         yield self.data
 
-    def iter_lines(self, decode_unicode=False):
-        yield self.data.decode().strip()
-
 
 if __name__ == "__main__":
     unittest.main()

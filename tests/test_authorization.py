@@ -37,10 +37,8 @@ class FakeResponse:
     def iter_content(self):
         for chunk in self._chunks:
             yield chunk
-
-    def iter_lines(self, decode_unicode=False):
         for line in self._lines:
-            yield line
+            yield f"{line}\n".encode("utf-8")
 
     def close(self):
         self.closed = True
