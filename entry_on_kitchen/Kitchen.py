@@ -637,26 +637,40 @@ class KitchenClient:
 
     @staticmethod
     def apply_delta(original: str, delta: List[List[Any]]) -> str:
-        """Apply delta operations to a string."""
+        """Apply the operations of one ``delta`` event to the text so far.
+
+        Delta events rebuild an output as JSON text: a string keeps its quotes
+        and escapes. Start from ``""``, apply each event's ``data`` in order for
+        its socket, and call ``json.loads`` on the finished text. Inserted text
+        is added exactly as given.
+
+        Args:
+            original: The text rebuilt so far.
+            delta: Operations ``["i", position, text]``, ``["d", position]`` or
+                ``["d", position, length]``. Positions refer to ``original``.
+                A replacement is a delete and an insert.
+
+        Returns:
+            The new text.
+        """
         result = list(original)
         offset = 0
+
+        def index(position: int) -> int:
+            # A negative position counts from the end.
+            return position if position >= 0 else max(len(result) + position, 0)
 
         for operation in delta:
             op_type = operation[0]
             if op_type == "d":
-                position = operation[1] + offset
-                length = operation[2] if len(operation) > 2 else 1
-                del result[position : position + length]
+                start = index(operation[1] + offset)
+                length = operation[2] if len(operation) == 3 else 1
+                del result[start : start + max(length, 0)]
                 offset -= length
             elif op_type == "i":
-                position = operation[1] + offset
+                start = index(operation[1] + offset)
                 text = operation[2]
-                if isinstance(text, str) and text.startswith('"'):
-                    try:
-                        text = json.loads(text)
-                    except Exception:
-                        pass
-                result[position:position] = list(str(text))
-                offset += len(str(text))
+                result[start:start] = text
+                offset += len(text)
 
         return "".join(result)
