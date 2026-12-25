@@ -31,10 +31,14 @@ _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
 _UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
 
 
-def _authorization_header_value(name: str, value: Any) -> Any:
-    """Trim a credential, or refuse one that cannot be sent without quoting it.
+_MALFORMED = object()
+
+
+def _authorization_header_value(value: Any) -> Any:
+    """Trim a credential, or answer ``_MALFORMED`` if it cannot be sent.
 
     The HTTP library's own errors quote the whole value, so check it first.
+    This does not raise: the traceback would keep the value in its locals.
     """
     if value is None:  # requests leaves such a header out
         return None
@@ -45,12 +49,7 @@ def _authorization_header_value(name: str, value: Any) -> Any:
         refused_start = isinstance(value, str) and value[:1].isspace()
         if not refused_start and not _UNSENDABLE_HEADER_CHARACTER.search(text):
             return value
-
-    label = "entry code" if name.lower() == "x-entry-auth-code" else "authorization token"
-    raise AuthorizationError(
-        f"Malformed {label}: it contains a line break or another character "
-        "that a header cannot carry"
-    )
+    return _MALFORMED
 
 
 class KitchenClient:
@@ -112,9 +111,23 @@ class KitchenClient:
         for key in list(request_headers):
             if str(key).lower() in _AUTHORIZATION_HEADER_NAMES:
                 del request_headers[key]
-        auth_headers = self.authorization.get_headers(force_refresh=force_refresh)
+        auth_headers = dict(self.authorization.get_headers(force_refresh=force_refresh))
+        malformed = None
         for name, value in auth_headers.items():
-            request_headers[name] = _authorization_header_value(name, value)
+            value = _authorization_header_value(value)
+            if value is _MALFORMED:
+                is_entry_code = str(name).lower() == "x-entry-auth-code"
+                malformed = "entry code" if is_entry_code else "authorization token"
+                break
+            request_headers[name] = value
+
+        if malformed:
+            # Error trackers record local variables, so hold no credential here.
+            del auth_headers, request_headers
+            raise AuthorizationError(
+                f"Malformed {malformed}: it contains a line break or another character "
+                "that a header cannot carry"
+            )
         return request_headers
 
     def _get_base_url(self) -> str:
