@@ -267,6 +267,32 @@ class SignedUrlRedactionTests(unittest.TestCase):
         self.assertIn(f"{raw_url}/redirect", str(err))
         assert_redacted(self, err, SECRET_SIG, "X-Amz-Signature")
 
+    def test_terminal_3xx_without_location_raises_http_error_and_redacts_query(self):
+        cases = (
+            (
+                "json body",
+                b'HTTP/1.1 302 Found\r\nContent-Type: application/json\r\n'
+                b'Content-Length: 23\r\nConnection: close\r\n\r\n{"not":"a run result!"}',
+            ),
+            (
+                "empty body",
+                b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        )
+        for label, raw_reply in cases:
+            with self.subTest(label=label):
+                raw_url = self._start_raw_server(raw_reply)
+                self.server.final_url = (
+                    f"{raw_url}/no-location?X-Amz-Signature={SECRET_SIG}&X-Amz-Expires=60"
+                )
+                with self.assertRaises(requests.HTTPError) as caught:
+                    list(self.client.stream("recipe", "entry", {}))
+
+                err = caught.exception
+                self.assertIn("302", str(err))
+                self.assertIn(f"{raw_url}/no-location", str(err))
+                assert_redacted(self, err, SECRET_SIG, "X-Amz-Signature", "X-Amz-Expires")
+
     def test_incomplete_403_body_preserves_http_status_and_redacts_query(self):
         raw_reply = (
             b"HTTP/1.1 403 Forbidden\r\n"

@@ -605,14 +605,21 @@ class KitchenClient:
         try:
             response = _send(requests.get, url, timeout, stream=True)
             response.raise_for_status()
-            try:
-                with _raising_timeouts():
-                    return response.json()
-            except ValueError:
-                failure_cls = ValueError
+            status_code = getattr(response, "status_code", None)
+            if isinstance(status_code, int) and 300 <= status_code < 400:
+                failure_cls = requests.HTTPError
                 failure_message = (
-                    f"Could not fetch the run result{location}: invalid JSON response"
+                    f"Could not fetch the run result (status {status_code}){location}"
                 )
+            else:
+                try:
+                    with _raising_timeouts():
+                        return response.json()
+                except ValueError:
+                    failure_cls = ValueError
+                    failure_message = (
+                        f"Could not fetch the run result{location}: invalid JSON response"
+                    )
         except requests.HTTPError as error:
             status_code = getattr(response, "status_code", None)
             if status_code is None:
