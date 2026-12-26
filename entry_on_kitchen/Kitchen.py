@@ -653,7 +653,7 @@ class KitchenClient:
         Returns:
             The new text.
         """
-        result = list(original)
+        result = original if isinstance(original, str) else "".join(original)
         offset = 0
 
         def index(position: int) -> int:
@@ -665,12 +665,13 @@ class KitchenClient:
             if op_type == "d":
                 start = index(operation[1] + offset)
                 length = operation[2] if len(operation) == 3 else 1
-                del result[start : start + max(length, 0)]
+                result = result[:start] + result[start + max(length, 0) :]
                 offset -= length
             elif op_type == "i":
                 start = index(operation[1] + offset)
                 text = operation[2]
-                result[start:start] = text
+                inserted = text if isinstance(text, str) else "".join(text)
+                result = "".join((result[:start], inserted, result[start:]))
                 offset += len(text)
 
-        return "".join(result)
+        return result

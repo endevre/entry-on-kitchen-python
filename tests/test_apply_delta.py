@@ -113,6 +113,41 @@ class ApplyDeltaTests(unittest.TestCase):
             with self.subTest(delta=delta):
                 self.assertEqual(apply_delta("abcde", delta), expected)
 
+    def test_large_insert(self):
+        big = "x" * 10_000_000
+        self.assertTrue(apply_delta("ab", [["i", 1, big]]) == "a" + big + "b")
+
+    def test_odd_operations_keep_their_results(self):
+        cases = [
+            ([["d", 1, 0]], "abcde"),
+            ([["d"]], IndexError),
+            ([["d", 4, 3], ["i", 4, "X"]], "aXbcd"),
+            ([["i", 0, "12"], ["d", 1, 2], ["i", 5, "3"]], "12ade3"),
+            ([["i", 1, "\U0001f600"], ["i", 0, "-"]], "a-\U0001f600bcde"),
+            ([["i", 1, "\ud83d"], ["i", 1, "\ude00"]], "a\ud83d\ude00bcde"),
+            ([["d", 1, -1.5]], "abcde"),
+            ([["d", 1, 1.5]], TypeError),
+            ([["i", 1.5, "X"]], TypeError),
+            ([["d", 1, None]], TypeError),
+            ([["i", 0, None]], TypeError),
+            ([["i", 0, 5]], TypeError),
+            ([["i", 0]], IndexError),
+            ([[]], IndexError),
+        ]
+        for delta, expected in cases:
+            with self.subTest(delta=delta):
+                if isinstance(expected, str):
+                    self.assertEqual(apply_delta("abcde", delta), expected)
+                else:
+                    with self.assertRaises(expected):
+                        apply_delta("abcde", delta)
+
+    def test_texts_that_are_lists_of_characters(self):
+        self.assertEqual(apply_delta(["a", "b"], [["i", 1, ["X", "Y"]]]), "aXYb")
+        for original in (None, 5):
+            with self.assertRaises(TypeError):
+                apply_delta(original, [])
+
 
 class ReadmeStreamingTests(unittest.TestCase):
     def run_example(self, events, heading="Streaming LLM Responses"):
