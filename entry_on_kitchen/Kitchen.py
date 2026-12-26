@@ -6,6 +6,7 @@ receiving real-time streaming updates.
 """
 
 import codecs
+import inspect
 import json
 import re
 import socket
@@ -13,7 +14,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
 
 import requests
-from urllib3.exceptions import ProtocolError, ReadTimeoutError
+from urllib3.exceptions import DecodeError, ProtocolError, ReadTimeoutError, SSLError
 
 from .auth import Authorization, AuthorizationError
 from .tools import (
@@ -30,6 +31,9 @@ _THINKING_LEVELS = frozenset(("off", "low", "medium", "high", "xhigh", "max"))
 _AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid"
 _AUTHORIZATION_HEADER_NAMES = frozenset(("authorization", "x-entry-auth-code"))
 _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
+# str.splitlines also cuts at characters that a JSON string may hold, such as U+2028.
+_LINE_END = re.compile(r"[\r\n]")
+_READ_SIZE = 64 * 1024  # the most that is taken from a response in one read
 # A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
 _UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
 
@@ -67,6 +71,94 @@ def _read(parts: Iterable[Any]) -> Iterator[Any]:
     """Iterate over a response body that is still arriving."""
     with _raising_timeouts():
         yield from parts
+
+
+def _read1(response: Any) -> Optional[Callable[..., bytes]]:
+    """``response.raw.read1``, if the body can be read with it (urllib3 2)."""
+    # requests already holds the body: it has been read from raw.
+    if getattr(response, "_content_consumed", False) is True:
+        return None
+    raw = getattr(response, "raw", None)
+    read1 = getattr(raw, "read1", None)
+    try:
+        if "decode_content" not in inspect.signature(read1).parameters:
+            return None
+    except (TypeError, ValueError):
+        return None
+    # urllib3 calls read1 on the file below it, which a custom adapter or a test
+    # double may not have.
+    if not hasattr(getattr(raw, "_fp", None), "read1"):
+        return None
+    # read1 leaves the chunks to http.client, which takes them apart only if
+    # "chunked" is the whole Transfer-Encoding.
+    if getattr(raw, "chunked", False) and not getattr(getattr(raw, "_fp", None), "chunked", False):
+        return None
+    return read1
+
+
+def _chunks(response: Any) -> Iterator[Any]:
+    """The body of a response, each part as soon as it has arrived."""
+    read1 = _read1(response)
+    if read1 is None:
+        # Byte by byte (the default): for a larger size, or for None, requests
+        # would wait until that much, the chunk or the end has arrived.
+        yield from response.iter_content()
+        return
+    # The errors are turned into those of requests, as iter_content does it.
+    try:
+        while True:
+            data = read1(_READ_SIZE, decode_content=True)
+            if not data:
+                return
+            yield data
+    except ProtocolError as error:
+        raise requests.exceptions.ChunkedEncodingError(error)
+    except DecodeError as error:
+        raise requests.exceptions.ContentDecodingError(error)
+    except ReadTimeoutError as error:
+        raise requests.ConnectionError(error)
+    except SSLError as error:
+        raise requests.exceptions.SSLError(error)
+
+
+def _text(response: Any, errors: str = "strict") -> Iterator[str]:
+    """Decode a response body as UTF-8, each piece as soon as it has arrived.
+
+    With ``errors="replace"``, invalid bytes and a character cut off at the end
+    become U+FFFD. Otherwise invalid bytes raise and a cut off end is dropped.
+    """
+    # Incremental decoding: a multi-byte character may span chunks. Like
+    # TextDecoder, "utf-8-sig" drops a leading byte order mark.
+    decoder = codecs.getincrementaldecoder("utf-8-sig")(errors)
+    for chunk in _read(_chunks(response)):
+        if chunk:
+            try:
+                text = decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
+            except UnicodeDecodeError as error:
+                # What stands before the bad byte can hold whole events: give it
+                # first. error.object includes bytes kept from the last piece.
+                yield error.object[: error.start].decode("utf-8")
+                raise
+            yield text
+    if errors == "replace":
+        yield decoder.decode(b"", True)
+
+
+def _lines(texts: Iterable[str]) -> Iterator[str]:
+    """Split text that arrives in pieces into lines at CR, LF and CRLF.
+
+    CR and LF each end a line, so a CRLF also gives an empty line, wherever the
+    pieces are cut. The caller has to skip empty lines.
+    """
+    pending: List[str] = []  # the pieces of the unfinished line, joined only once
+    for text in texts:
+        first, *rest = _LINE_END.split(text)
+        pending.append(first)
+        if rest:
+            yield "".join(pending)
+            yield from rest[:-1]
+            pending = [rest[-1]]
+    yield "".join(pending)
 
 
 _MALFORMED = object()
@@ -641,15 +733,7 @@ class KitchenClient:
 
     def _iter_response_events(self, response: Any) -> Iterator[Dict[str, Any]]:
         """Parse SSE and concatenated JSON response chunks into events."""
-        # Incremental decoding: a multi-byte character may span chunks. Like
-        # TextDecoder, "utf-8-sig" drops a leading byte order mark.
-        decoder = codecs.getincrementaldecoder("utf-8-sig")()
-        texts = (
-            decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
-            for chunk in _read(response.iter_content())
-            if chunk
-        )
-        for value in self._split_stream_values(texts):
+        for value in self._split_stream_values(_text(response)):
             event = self._parse_stream_event(value)
             if event:
                 yield event
@@ -754,7 +838,7 @@ class KitchenClient:
                     response.raise_for_status()
                 if retry_before_event:
                     continue
-                for line in _read(response.iter_lines(decode_unicode=True)):
+                for line in _lines(_text(response, "replace")):
                     if not line:
                         continue
                     line = line.strip()
