@@ -56,17 +56,22 @@ class BearerAuthorization(Authorization):
         self._get_token = get_token
 
     def get_headers(self, force_refresh: bool = False) -> Dict[str, str]:
+        failed = False
         try:
             token = self._get_token(bool(force_refresh))
         except AuthorizationError:
             raise
         except Exception:
+            failed = True
+        if failed:
             # Do not leak a provider exception (which may contain a token) in
-            # the public client error.  The provider remains the owner of
-            # refresh diagnostics.
-            raise AuthorizationError("Bearer authorization provider failed") from None
+            # the public client error.  Raising outside the ``except`` block
+            # keeps it out of ``__context__`` too.  The provider remains the
+            # owner of refresh diagnostics.
+            raise AuthorizationError("Bearer authorization provider failed")
 
         if not isinstance(token, str) or not token.strip():
+            del token  # not a usable token, but it may still be a secret
             raise AuthorizationError("Bearer authorization provider returned no token")
 
         # Preserve raw Authorization semantics.  Do not add or remove a
