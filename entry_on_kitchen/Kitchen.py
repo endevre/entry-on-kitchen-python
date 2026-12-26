@@ -229,16 +229,23 @@ def _is_valid_header_value(value: Any) -> bool:
 
 
 def _redact_url(url: Any) -> Optional[str]:
-    """Return a URL without its userinfo, query string or fragment."""
+    """Return an HTTP(S) URL without its userinfo, query string or fragment."""
     if not isinstance(url, str):
         return None
+    stripped = url.strip()
+    if not stripped:
+        return None
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(stripped)
+        hostname = parts.hostname
     except ValueError:
         return None
+    if parts.scheme.lower() not in ("http", "https") or not hostname:
+        return None
     netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
-    redacted = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-    return redacted or None
+    if not netloc:
+        return None
+    return urlunsplit((parts.scheme, netloc, parts.path, "", "")) or None
 
 
 def _authorization_header_value(value: Any) -> Any:
@@ -313,15 +320,6 @@ class KitchenClient:
         malformed_custom: Optional[str] = None
         if custom_headers:
             for name, value in dict(custom_headers).items():
-                # Auth headers are client-owned. Skip case variants supplied by
-                # a caller before putting the capability's current value in place.
-                if isinstance(name, str) and name.lower() in _AUTHORIZATION_HEADER_NAMES:
-                    continue
-                if (
-                    isinstance(name, bytes)
-                    and name.decode("latin-1").lower() in _AUTHORIZATION_HEADER_NAMES
-                ):
-                    continue
                 if not _is_valid_header_name(name):
                     malformed_custom = "header name"
                     break
@@ -329,6 +327,13 @@ class KitchenClient:
                     safe_name = name.decode("ascii") if isinstance(name, bytes) else name
                     malformed_custom = f"header {safe_name!r}"
                     break
+                # Auth headers are client-owned. Skip case variants supplied by
+                # a caller before putting the capability's current value in place.
+                normalized_name = (
+                    name.decode("ascii").lower() if isinstance(name, bytes) else name.lower()
+                )
+                if normalized_name in _AUTHORIZATION_HEADER_NAMES:
+                    continue
                 request_headers[name] = value
 
         if malformed_custom:
@@ -598,12 +603,12 @@ class KitchenClient:
         # block with no request/response attached so signed query parameters
         # never leak via str(), repr(), __cause__, __context__, or attributes.
         try:
-            response = _send(requests.get, url, timeout)
+            response = _send(requests.get, url, timeout, stream=True)
             response.raise_for_status()
             try:
                 with _raising_timeouts():
                     return response.json()
-            except (requests.exceptions.InvalidJSONError, ValueError):
+            except ValueError:
                 failure_cls = ValueError
                 failure_message = (
                     f"Could not fetch the run result{location}: invalid JSON response"
@@ -645,6 +650,9 @@ class KitchenClient:
                 if type(error) in _REWRITABLE_REQUEST_EXCEPTIONS
                 else requests.RequestException
             )
+            failure_message = f"Could not fetch the run result{location}: request failed"
+        except (UnicodeError, ValueError):
+            failure_cls = requests.RequestException
             failure_message = f"Could not fetch the run result{location}: request failed"
         finally:
             self._close_response(response)

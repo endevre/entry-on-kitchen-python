@@ -1,5 +1,6 @@
 import json
 import socket
+import socketserver
 import threading
 import time
 import traceback
@@ -15,6 +16,7 @@ from entry_on_kitchen import (
     EntryCodeAuthorization,
     KitchenClient,
 )
+from entry_on_kitchen.Kitchen import _redact_url
 
 
 SECRET_SIG = "sig_9f8e7d6c5b4a3210"
@@ -217,6 +219,126 @@ class SignedUrlRedactionTests(unittest.TestCase):
         self.assertNotIn("?", str(err))
         assert_redacted(self, err, SECRET_SIG, "X-Amz-Signature", "X-Amz-Expires")
 
+    def test_whitespace_prefixed_signed_url_with_userinfo_is_redacted(self):
+        host = f"127.0.0.1:{self.server.server_address[1]}"
+        self.server.final_url = (
+            f"\u00a0http://user:{SECRET_PASS}@{host}/forbidden"
+            f"?X-Amz-Signature={SECRET_SIG}#{SECRET_FRAG}"
+        )
+        with self.assertRaises(requests.HTTPError) as caught:
+            list(self.client.stream("recipe", "entry", {}))
+
+        err = caught.exception
+        self.assertIn("403", str(err))
+        self.assertIn(f"http://{host}/forbidden", str(err))
+        assert_redacted(
+            self, err, SECRET_PASS, SECRET_SIG, "X-Amz-Signature", SECRET_FRAG
+        )
+
+    def test_non_http_or_malformed_url_is_omitted_from_error_message(self):
+        self.assertIsNone(_redact_url(f"ftp://user:{SECRET_PASS}@example.com/a?sig={SECRET_SIG}"))
+        self.assertIsNone(_redact_url(f"not-a-url/{SECRET_PASS}?sig={SECRET_SIG}"))
+        self.assertIsNone(_redact_url(f"http://user:{SECRET_PASS}@/path?sig={SECRET_SIG}"))
+        self.assertIsNone(_redact_url(f"http://[::1/{SECRET_PASS}?sig={SECRET_SIG}"))
+
+        self.server.final_url = f"not-a-url/{SECRET_PASS}?X-Amz-Signature={SECRET_SIG}"
+        with self.assertRaises(requests.RequestException) as caught:
+            list(self.client.stream("recipe", "entry", {}))
+
+        err = caught.exception
+        assert_redacted(self, err, SECRET_PASS, SECRET_SIG, "X-Amz-Signature", "not-a-url")
+
+    def test_redirect_with_non_utf8_location_is_sanitized(self):
+        raw_reply = (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: /next/\xff?X-Amz-Signature="
+            + SECRET_SIG.encode("ascii")
+            + b"\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        raw_url = self._start_raw_server(raw_reply)
+        self.server.final_url = f"{raw_url}/redirect?X-Amz-Signature={SECRET_SIG}"
+
+        with self.assertRaises(requests.RequestException) as caught:
+            list(self.client.stream("recipe", "entry", {}))
+
+        err = caught.exception
+        self.assertIn(f"{raw_url}/redirect", str(err))
+        assert_redacted(self, err, SECRET_SIG, "X-Amz-Signature")
+
+    def test_incomplete_403_body_preserves_http_status_and_redacts_query(self):
+        raw_reply = (
+            b"HTTP/1.1 403 Forbidden\r\n"
+            b"Content-Length: 500\r\n"
+            b"Connection: close\r\n\r\n"
+            b"partial"
+        )
+        raw_url = self._start_raw_server(raw_reply)
+        self.server.final_url = (
+            f"{raw_url}/truncated?X-Amz-Signature={SECRET_SIG}&X-Amz-Expires=60"
+        )
+
+        with self.assertRaises(requests.HTTPError) as caught:
+            list(self.client.stream("recipe", "entry", {}))
+
+        err = caught.exception
+        self.assertIn("403", str(err))
+        self.assertIn(f"{raw_url}/truncated", str(err))
+        assert_redacted(self, err, SECRET_SIG, "X-Amz-Signature", "X-Amz-Expires")
+
+    def test_invalid_json_handling_works_without_requests_invalid_json_error(self):
+        class PlainJsonErrorResponse:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return json.loads(f"not json {SECRET_SIG}")
+
+            def close(self):
+                return None
+
+        self.server.final_url = f"{self.server.url}/plain-json?X-Amz-Signature={SECRET_SIG}"
+        with patch("entry_on_kitchen.Kitchen.requests.get", return_value=PlainJsonErrorResponse()):
+            # Simulate Requests 2.25.0 where requests.exceptions.InvalidJSONError does not exist.
+            saved = getattr(requests.exceptions, "InvalidJSONError", None)
+            if saved is not None:
+                delattr(requests.exceptions, "InvalidJSONError")
+            try:
+                with self.assertRaises(ValueError) as caught:
+                    list(self.client.stream("recipe", "entry", {}))
+            finally:
+                if saved is not None:
+                    setattr(requests.exceptions, "InvalidJSONError", saved)
+
+        err = caught.exception
+        self.assertIn(f"{self.server.url}/plain-json", str(err))
+        assert_redacted(self, err, SECRET_SIG, "X-Amz-Signature")
+
+    def _start_raw_server(self, reply_bytes):
+        class RawHandler(socketserver.BaseRequestHandler):
+            def handle(self):
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.request.sendall(reply_bytes)
+
+        class RawServer(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        raw_server = RawServer(("127.0.0.1", 0), RawHandler)
+        thread = threading.Thread(target=raw_server.serve_forever, args=(0.05,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(raw_server.server_close)
+        self.addCleanup(raw_server.shutdown)
+        return f"http://127.0.0.1:{raw_server.server_address[1]}"
+
 
 class CustomHeaderValidationTests(unittest.TestCase):
     def setUp(self):
@@ -314,6 +436,28 @@ class CustomHeaderValidationTests(unittest.TestCase):
         for text in (str(err), repr(err), repr(err.args)):
             self.assertNotIn(SECRET_HEAD, text)
             self.assertNotIn(SECRET_TAIL, text)
+        self.assertEqual(self.server.received_headers, [])
+
+    def test_malformed_values_under_reserved_header_names_are_rejected(self):
+        for header_name in (
+            "Authorization",
+            "authorization",
+            "X-ENTRY-AUTH-CODE",
+            "x-entry-auth-code",
+            b"Authorization",
+        ):
+            headers = {header_name: f"Bearer {SECRET_HEAD}\n{SECRET_TAIL}"}
+            for call_name, call in self._calls(headers):
+                with self.subTest(header=header_name, call=call_name):
+                    with self.assertRaises(ValueError) as caught:
+                        call()
+                    err = caught.exception
+                    self.assertIsNone(err.__cause__)
+                    self.assertIsNone(err.__context__)
+                    for text in (str(err), repr(err), repr(err.args)):
+                        self.assertNotIn(SECRET_HEAD, text)
+                        self.assertNotIn(SECRET_TAIL, text)
+
         self.assertEqual(self.server.received_headers, [])
 
     def test_valid_custom_headers_reach_the_server(self):
