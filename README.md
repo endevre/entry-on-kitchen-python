@@ -89,6 +89,9 @@ Bearer requests are retried at most once after HTTP 401 or the Runner's exact
 stream event has been emitted. Generic 403 responses and static entry-code
 requests are never retried.
 
+No request that carries a code or token follows a redirect: a 3xx answer raises
+`requests.HTTPError`.
+
 ### Methods
 
 #### `sync(recipe_id, entry_id, body, use_kitchen_billing=False, llm_override=None, api_key_override=None, headers=None, thinking_override=None, timeout=None)`
@@ -105,6 +108,9 @@ Execute a recipe synchronously and wait for the complete result.
 - `thinking_override` (str, optional): Standardized runtime thinking level: `off`, `low`, `medium`, `high`, `xhigh`, or `max`
 - `timeout` (float or tuple, optional): See [Timeouts](#timeouts)
 
+With any of the four overrides, a `body` that is neither a dict nor `None`,
+given as it is or as JSON text, raises `ValueError` before anything is sent.
+
 **Returns:**
 Dictionary containing:
 - `runId`: The execution run ID
@@ -112,6 +118,12 @@ Dictionary containing:
 - `result`: The execution result (if successful)
 - `error`: Error message (if failed)
 - `exitBlock`: Exit block information
+
+An answer that is empty or not JSON gives `status` `"error"` with `error` and
+`_statusCode`, or raises `requests.HTTPError` if its status is an error.
+
+`run_with_tools` does not run the tools asked for in the last round that
+`max_tool_iterations` allows, since no request would carry their results.
 
 **Example:**
 ```python
@@ -161,6 +173,7 @@ Dictionary objects representing stream events with keys:
 - `"info"`: Informational messages
 - `"end"`: Final event of a run, successful or not
 - `"error"`: The run failed
+- `"cancel"`: The run was cancelled
 
 A run failed when the event's `type` is `"error"`, or it is an `"end"` whose
 `statusCode` is not 200. The reason is `data["error"]`; if `data` is plain text
@@ -494,7 +507,7 @@ result = client.sync(
 
 ## Requirements
 
-- Python 3.7 or higher
+- Python 3.8 or higher
 - `requests` library
 
 ## Error Handling

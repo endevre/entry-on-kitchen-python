@@ -72,6 +72,21 @@ def _read(parts: Iterable[Any]) -> Iterator[Any]:
 _MALFORMED = object()
 
 
+def _refuse_redirect(response: Any, **_: Any) -> None:
+    """Raise for a 3xx answer to a request that carries credentials.
+
+    Run as a response hook, so that requests never reads the Location header:
+    for a malformed one it raises errors of other kinds.
+    """
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise requests.HTTPError(
+            f"The server answered with a redirect (status {response.status_code}), which is "
+            "not followed because the request carries credentials",
+            response=response,
+        )
+
+
 def _authorization_header_value(value: Any) -> Any:
     """Trim a credential, or answer ``_MALFORMED`` if it cannot be sent.
 
@@ -183,6 +198,18 @@ class KitchenClient:
     ) -> str:
         """Prepare a request body and apply optional Kitchen overrides."""
         body_obj = json.loads(body) if isinstance(body, str) else json.loads(json.dumps(body))
+
+        has_override = (
+            use_kitchen_billing
+            or llm_override
+            or (thinking_override is not None and str(thinking_override).strip() != "")
+            or (api_key_override and isinstance(api_key_override, dict))
+        )
+        # An override can only be added to an object: the given data would be lost.
+        if has_override and body_obj is not None and not isinstance(body_obj, dict):
+            raise ValueError(
+                "The body must be an object to take an override, not a list, a text or a number"
+            )
 
         if use_kitchen_billing:
             if isinstance(body_obj, dict):
@@ -353,6 +380,8 @@ class KitchenClient:
                 "headers": self._get_headers(
                     headers, force_refresh=force_refresh or attempt == 1
                 ),
+                "allow_redirects": False,
+                "hooks": {"response": _refuse_redirect},
             }
             if stream:
                 request_kwargs["stream"] = True
@@ -448,7 +477,12 @@ class KitchenClient:
             return result
         except Exception:
             response.raise_for_status()
-            return None
+            return {
+                "status": "error",
+                "error": f"The server answered with status {response.status_code} "
+                "but without a usable JSON answer",
+                "_statusCode": response.status_code,
+            }
 
     def run_with_tools(
         self,
@@ -476,7 +510,7 @@ class KitchenClient:
         # Only when given, so that a sync() overridden without it still works.
         limit = {} if timeout is None else {"timeout": timeout}
 
-        for _ in range(max_tool_iterations):
+        for iteration in range(max_tool_iterations):
             # sync() acquires the current authorization immediately before each
             # iteration, including every continuation request.
             response = self.sync(
@@ -495,6 +529,9 @@ class KitchenClient:
             request = get_tool_call_request(response)
             if not request:
                 return response
+            # No request would carry the results of the last round.
+            if iteration == max_tool_iterations - 1:
+                break
 
             tool_results = []
             for tool_call in request.get("tool_calls", []):
@@ -513,6 +550,9 @@ class KitchenClient:
                 else:
                     try:
                         output = handler(tool_call.get("arguments", {}), tool_call)
+                        # Fails here, as this call's error, for a result that cannot be sent.
+                        # NaN and Infinity are not JSON, though dumps writes them by default.
+                        json.dumps(output, allow_nan=False)
                         tool_result = create_tool_result(
                             tool_call_id=tool_call.get("id"), name=name, output=output
                         )
