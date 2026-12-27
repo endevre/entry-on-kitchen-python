@@ -12,6 +12,7 @@ import re
 import socket
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, Union
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from urllib3.exceptions import DecodeError, ProtocolError, ReadTimeoutError, SSLError
@@ -34,8 +35,24 @@ _SSE_FIELD = re.compile(r"[A-Za-z_-]*:")
 # str.splitlines also cuts at characters that a JSON string may hold, such as U+2028.
 _LINE_END = re.compile(r"[\r\n]")
 _READ_SIZE = 64 * 1024  # the most that is taken from a response in one read
+# A header name is a non-empty HTTP token (RFC 9110 tchar).
+_VALID_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 # A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
 _UNSENDABLE_HEADER_CHARACTER = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
+_REWRITABLE_REQUEST_EXCEPTIONS = frozenset(
+    (
+        requests.TooManyRedirects,
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError,
+        requests.exceptions.InvalidURL,
+        requests.exceptions.MissingSchema,
+        requests.exceptions.InvalidSchema,
+        requests.exceptions.URLRequired,
+        requests.exceptions.InvalidProxyURL,
+        requests.exceptions.RetryError,
+        requests.RequestException,
+    )
+)
 
 # Seconds, or a (connect, read) pair, as requests takes them.
 Timeout = Union[float, Tuple[Optional[float], Optional[float]]]
@@ -179,6 +196,58 @@ def _refuse_redirect(response: Any, **_: Any) -> None:
         )
 
 
+def _is_valid_header_name(name: Any) -> bool:
+    """Return True if ``name`` is a valid HTTP header name."""
+    if isinstance(name, bytes):
+        try:
+            name = name.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+    return isinstance(name, str) and bool(_VALID_HEADER_NAME.fullmatch(name))
+
+
+def _is_valid_header_value(value: Any) -> bool:
+    """Return True if ``value`` can be sent as an HTTP header value.
+
+    Does not raise: the traceback would keep the value in its locals.
+    """
+    if value is None:  # requests leaves such a header out
+        return True
+    if not isinstance(value, (str, bytes)):
+        return False
+    if isinstance(value, str):
+        # requests refuses leading whitespace (including U+0085, U+00A0) and
+        # CR/LF; http.client refuses control characters and non-latin-1 chars.
+        if value[:1].isspace():
+            return False
+        text = value
+    else:
+        if value[:1] in (b" ", b"\t", b"\r", b"\n", b"\x0b", b"\x0c"):
+            return False
+        text = value.decode("latin-1")
+    return not _UNSENDABLE_HEADER_CHARACTER.search(text)
+
+
+def _redact_url(url: Any) -> Optional[str]:
+    """Return an HTTP(S) URL without its userinfo, query string or fragment."""
+    if not isinstance(url, str):
+        return None
+    stripped = url.strip()
+    if not stripped:
+        return None
+    try:
+        parts = urlsplit(stripped)
+        hostname = parts.hostname
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not hostname:
+        return None
+    netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
+    if not netloc:
+        return None
+    return urlunsplit((parts.scheme, netloc, parts.path, "", "")) or None
+
+
 def _authorization_header_value(value: Any) -> Any:
     """Trim a credential, or answer ``_MALFORMED`` if it cannot be sent.
 
@@ -247,28 +316,52 @@ class KitchenClient:
         force_refresh: bool = False,
     ) -> Dict[str, str]:
         """Build one request's headers and acquire auth immediately before it."""
-        request_headers = {"Content-Type": "application/json"}
+        request_headers: Dict[Any, Any] = {"Content-Type": "application/json"}
+        malformed_custom: Optional[str] = None
         if custom_headers:
-            request_headers.update(custom_headers)
+            for name, value in dict(custom_headers).items():
+                if not _is_valid_header_name(name):
+                    malformed_custom = "header name"
+                    break
+                if not _is_valid_header_value(value):
+                    safe_name = name.decode("ascii") if isinstance(name, bytes) else name
+                    malformed_custom = f"header {safe_name!r}"
+                    break
+                # Auth headers are client-owned. Skip case variants supplied by
+                # a caller before putting the capability's current value in place.
+                normalized_name = (
+                    name.decode("ascii").lower() if isinstance(name, bytes) else name.lower()
+                )
+                if normalized_name in _AUTHORIZATION_HEADER_NAMES:
+                    continue
+                request_headers[name] = value
 
-        # Auth headers are client-owned. Remove case variants supplied by a
-        # caller before putting the capability's current value in place.
-        for key in list(request_headers):
-            if str(key).lower() in _AUTHORIZATION_HEADER_NAMES:
-                del request_headers[key]
+        if malformed_custom:
+            # Error trackers record local variables, so hold no header values here.
+            del custom_headers, request_headers, name, value
+            raise ValueError(
+                f"Malformed {malformed_custom}: it contains a line break or another "
+                "character that a header cannot carry"
+            )
+
         auth_headers = dict(self.authorization.get_headers(force_refresh=force_refresh))
         malformed = None
         for name, value in auth_headers.items():
+            if not _is_valid_header_name(name):
+                malformed = "authorization header name"
+                break
             value = _authorization_header_value(value)
             if value is _MALFORMED:
-                is_entry_code = str(name).lower() == "x-entry-auth-code"
+                is_entry_code = (
+                    name.decode("ascii").lower() if isinstance(name, bytes) else name.lower()
+                ) == "x-entry-auth-code"
                 malformed = "entry code" if is_entry_code else "authorization token"
                 break
             request_headers[name] = value
 
         if malformed:
             # Error trackers record local variables, so hold no credential here.
-            del auth_headers, request_headers
+            del auth_headers, request_headers, name, value
             raise AuthorizationError(
                 f"Malformed {malformed}: it contains a line break or another character "
                 "that a header cannot carry"
@@ -499,11 +592,84 @@ class KitchenClient:
         if not url:
             raise ValueError("Final payload reference does not include a URL")
 
+        safe_url = _redact_url(url)
+        location = f" from {safe_url}" if safe_url else ""
+        failure_cls: Optional[type] = None
+        failure_message: Optional[str] = None
+        response = None
+
         # Signed final-payload URLs carry their own authorization and must not
-        # receive Kitchen credentials.
-        response = _send(requests.get, url, timeout)
-        response.raise_for_status()
-        return response.json()
+        # receive Kitchen credentials. Errors are re-raised outside the except
+        # block with no request/response attached so signed query parameters
+        # never leak via str(), repr(), __cause__, __context__, or attributes.
+        try:
+            response = _send(requests.get, url, timeout, stream=True)
+            response.raise_for_status()
+            status_code = getattr(response, "status_code", None)
+            if isinstance(status_code, int) and 300 <= status_code < 400:
+                failure_cls = requests.HTTPError
+                failure_message = (
+                    f"Could not fetch the run result (status {status_code}){location}"
+                )
+            else:
+                try:
+                    with _raising_timeouts():
+                        return response.json()
+                except ValueError:
+                    failure_cls = ValueError
+                    failure_message = (
+                        f"Could not fetch the run result{location}: invalid JSON response"
+                    )
+        except requests.HTTPError as error:
+            status_code = getattr(response, "status_code", None)
+            if status_code is None:
+                status_code = getattr(getattr(error, "response", None), "status_code", None)
+            failure_cls = requests.HTTPError
+            if status_code is not None:
+                failure_message = (
+                    f"Could not fetch the run result (status {status_code}){location}"
+                )
+            else:
+                failure_message = f"Could not fetch the run result{location}"
+        except requests.ReadTimeout:
+            failure_cls = requests.ReadTimeout
+            failure_message = f"Could not fetch the run result{location}: request timed out"
+        except requests.ConnectTimeout:
+            failure_cls = requests.ConnectTimeout
+            failure_message = f"Could not fetch the run result{location}: request timed out"
+        except requests.Timeout:
+            failure_cls = requests.Timeout
+            failure_message = f"Could not fetch the run result{location}: request timed out"
+        except requests.exceptions.SSLError:
+            failure_cls = requests.exceptions.SSLError
+            failure_message = f"Could not fetch the run result{location}: TLS/SSL error"
+        except requests.exceptions.ProxyError:
+            failure_cls = requests.exceptions.ProxyError
+            failure_message = (
+                f"Could not fetch the run result{location}: proxy connection failed"
+            )
+        except requests.ConnectionError:
+            failure_cls = requests.ConnectionError
+            failure_message = f"Could not fetch the run result{location}: connection failed"
+        except requests.RequestException as error:
+            failure_cls = (
+                type(error)
+                if type(error) in _REWRITABLE_REQUEST_EXCEPTIONS
+                else requests.RequestException
+            )
+            failure_message = f"Could not fetch the run result{location}: request failed"
+        except (UnicodeError, ValueError):
+            failure_cls = requests.RequestException
+            failure_message = f"Could not fetch the run result{location}: request failed"
+        finally:
+            self._close_response(response)
+            response = None
+
+        if failure_cls is not None and failure_message is not None:
+            del url, ref, response
+            raise failure_cls(failure_message)
+
+        raise RuntimeError("unreachable final payload fetch state")
 
     def _hydrate_terminal_event(
         self, event: Dict[str, Any], timeout: Optional[Timeout] = None
