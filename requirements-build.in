@@ -1,0 +1,5 @@
+# Build frontend and build backend used to create the distributions.
+# requirements-build.txt is compiled from this file.
+build>=1.0.0
+setuptools>=61.0
+wheel
